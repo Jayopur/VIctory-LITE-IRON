@@ -11,6 +11,10 @@ if /i "%~1"=="8gb" (
   if not defined VICTORY_SEND_SPARE_MB set "VICTORY_SEND_SPARE_MB=16"
 )
 
+rem VICTORY_GAME_EXE (set by Launcher.cmd, or by hand) names the title executable
+rem directly; its folder becomes VICTORY_GAME_DIR and the search below is skipped.
+if defined VICTORY_GAME_EXE goto :have_game_exe
+
 set "saved_cfg=%~dp0.victory-game-dir.txt"
 if not defined VICTORY_GAME_DIR if exist "%saved_cfg%" (
   set /p "VICTORY_GAME_DIR="<"%saved_cfg%"
@@ -46,11 +50,25 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
 )
 >"%saved_cfg%" echo %VICTORY_GAME_DIR%
 echo [VIctory LITE] Saved game folder path for future launches.
+goto :have_game_dir
+
+:have_game_exe
+set "VICTORY_GAME_EXE=%VICTORY_GAME_EXE:"=%"
+if not exist "%VICTORY_GAME_EXE%" (
+  echo [ERROR] VICTORY_GAME_EXE does not exist: "%VICTORY_GAME_EXE%" 1>&2
+  pause
+  exit /b 2
+)
+for %%F in ("%VICTORY_GAME_EXE%") do set "VICTORY_GAME_DIR=%%~dpF"
+call :clean_game_dir
 
 :have_game_dir
 echo [VIctory LITE] Game folder: "%VICTORY_GAME_DIR%"
+if not defined VICTORY_GAME_EXE set "VICTORY_GAME_EXE=%VICTORY_GAME_DIR%\game_scarlett_master.exe"
+echo [VIctory LITE] Executable:  "%VICTORY_GAME_EXE%"
 
 set "runner=%~dp0target\release\victory.exe"
+if defined VICTORY_RUNNER set "runner=%VICTORY_RUNNER:"=%"
 if not exist "%runner%" set "runner=%~dp0victory.exe"
 if not exist "%runner%" goto :missing_runner
 goto :have_runner
@@ -184,7 +202,8 @@ if not defined VICTORY_SHARPEN set "VICTORY_SHARPEN=0.55"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 
 echo [VIctory LITE] Launching "%runner%" ...
-"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
+if not defined VICTORY_CONSOLE_MODEL set "VICTORY_CONSOLE_MODEL=series-s"
+"%runner%" run "%VICTORY_GAME_EXE%" --console %VICTORY_CONSOLE_MODEL% --execute %VICTORY_RUN_ARGS%
 set "run_rc=%errorlevel%"
 if not "%run_rc%"=="0" (
   echo.
