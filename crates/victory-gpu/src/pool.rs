@@ -187,6 +187,23 @@ impl Ripe {
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
+/// Whether [`Ranges::take`] places a piece in the tightest free range
+/// (`VICTORY_POOL_BEST_FIT`, on unless `0`).
+fn best_fit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BEST_FIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_BEST_FIT").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`best_fit`].
+    static TEST_BEST_FIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The free ranges of a block: start and length, never two that touch.
 struct Ranges(BTreeMap<u64, u64>);
 
@@ -195,12 +212,15 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    /// A place for `len` bytes at a multiple of `align`: in the free range it
+    /// leaves the least of (an exact fit at once; the lowest on a tie), so that
+    /// small pieces fill small holes and large ranges stay whole for large
+    /// textures and can join into a whole block to give back
+    /// (`VICTORY_POOL_BEST_FIT=0`: the lowest place that fits, as before).
+    /// After Foxhound (readmet3xt-lab/foxhound, pool.rs `place`,
+    /// GPL-3.0-or-later).
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
-            let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+        let (start, size, at) = if best_fit() { self.tightest(len, align) } else { self.lowest(len, align) }?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -209,6 +229,36 @@ impl Ranges {
             self.0.insert(at + len, start + size - at - len);
         }
         Some(at)
+    }
+
+    /// The lowest free range `len` bytes at a multiple of `align` fit in:
+    /// its start and size, and the place in it.
+    fn lowest(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.0.iter().find_map(|(&start, &size)| {
+            let at = start.next_multiple_of(align);
+            (at + len <= start + size).then_some((start, size, at))
+        })
+    }
+
+    /// As [`Ranges::lowest`], the free range that is left with the fewest
+    /// bytes.
+    fn tightest(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
+            let at = start.next_multiple_of(align);
+            if at + len > start + size {
+                continue;
+            }
+            let left = size - len;
+            if left == 0 {
+                return Some((start, size, at));
+            }
+            // (ranges come lowest first: a later one wins only with less left)
+            if best.is_none_or(|b| left < b.3) {
+                best = Some((start, size, at, left));
+            }
+        }
+        best.map(|(start, size, at, _)| (start, size, at))
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -721,6 +771,33 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn a_small_piece_takes_the_tightest_hole() {
+        // Free: [0, 300) and [400, 450): holes of 300 and 50.
+        let ranges = || {
+            let mut r = Ranges::new(1000);
+            r.0.clear();
+            r.0.insert(0, 300);
+            r.0.insert(400, 50);
+            r
+        };
+        TEST_BEST_FIT.set(Some(true));
+        let mut r = ranges();
+        assert_eq!(r.take(40, 4), Some(400), "the 50-byte hole leaves less");
+        assert_eq!(r.take(300, 4), Some(0), "an exact fit");
+        assert_eq!(r.take(10, 4), Some(440), "what is left of the small hole");
+        // On a tie the lower range wins.
+        let mut r = Ranges::new(1000);
+        r.0.clear();
+        r.0.insert(0, 64);
+        r.0.insert(512, 64);
+        assert_eq!(r.take(32, 4), Some(0));
+        TEST_BEST_FIT.set(Some(false));
+        let mut r = ranges();
+        assert_eq!(r.take(40, 4), Some(0), "first fit: the lowest");
+        TEST_BEST_FIT.set(None);
     }
 
     #[test]

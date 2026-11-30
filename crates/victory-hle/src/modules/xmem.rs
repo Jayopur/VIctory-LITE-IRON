@@ -178,6 +178,9 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    if !at.is_null() && base.is_null() {
+        title_reservations().insert(at as usize, size);
+    }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
@@ -371,6 +374,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            title_reservations().remove(&(address as usize));
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -386,6 +390,44 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
 /// A retail console has no tools memory.
 pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
     0
+}
+
+/// The title's reservations from [`XMemVirtualAlloc`] at addresses of our
+/// choosing, by address: their size. For the memory report only
+/// ([`title_memory`]), which tells the title's memory from ours by them.
+static TITLE_RESERVATIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn title_reservations() -> MutexGuard<'static, BTreeMap<usize, usize>> {
+    TITLE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Every physical-page section made, as long as it lives (memory report).
+static SECTIONS: Mutex<Vec<std::sync::Weak<Section>>> = Mutex::new(Vec::new());
+
+/// What the title holds of host memory, for the memory report
+/// (`crate::memreport`).
+pub struct TitleMemory {
+    /// Its reservations: address and size, by address.
+    pub reservations: Vec<(usize, usize)>,
+    /// Physical-page sections alive, in bytes: their whole size.
+    pub sections: u64,
+    /// Of that, the pages committed through our own window on each section
+    /// (DirectStorage writes); views the title maps commit pages too, which
+    /// this does not see.
+    pub sections_committed: u64,
+}
+
+pub fn title_memory() -> TitleMemory {
+    let reservations = title_reservations().iter().map(|(&a, &n)| (a, n)).collect();
+    let mut sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    sections.retain(|s| s.strong_count() > 0);
+    let (mut whole, mut committed) = (0u64, 0u64);
+    for s in sections.iter().filter_map(std::sync::Weak::upgrade) {
+        whole += (s.pages * PAGE) as u64;
+        let bits: u64 = s.committed.iter().map(|w| u64::from(w.load(Ordering::Relaxed).count_ones())).sum();
+        committed += bits * PAGE as u64;
+    }
+    TitleMemory { reservations, sections: whole, sections_committed: committed }
 }
 
 // Physical pages: on the console, 64 KiB frames a title maps into its own
@@ -695,6 +737,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
+    SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&section));
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
@@ -2013,6 +2056,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+        if kind & MEM_RELEASE != 0 {
+            title_reservations().remove(&(address as usize));
+        }
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }

@@ -573,6 +573,17 @@ impl Player {
         let began = Instant::now();
         let frame = Frame::read(&folder.join("frame.bin"))?;
         let (device, info) = make_device(&frame, options.debug, options.breadcrumbs)?;
+        // (the debug layer's errors, said when a setup step fails: the report that
+        // would carry them is never made then)
+        let info_for_errors = info.clone();
+        let dump = |e: anyhow::Error| {
+            if let Some(q) = &info_for_errors {
+                for m in debug_messages(q) {
+                    eprintln!("{m}");
+                }
+            }
+            e
+        };
         // SAFETY: plain creation and queries.
         let (queue, frequency) = unsafe {
             let queue: ID3D12CommandQueue =
@@ -627,19 +638,24 @@ impl Player {
         player.check()?;
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         let mut step = |what: &'static str, at: &mut Instant| {
+            // (said as it happens: a step that loses the card says nothing after)
+            eprintln!("replay: {what} done in {:.1} s", at.elapsed().as_secs_f64());
             steps.push((what, at.elapsed()));
             *at = Instant::now();
         };
         let mut at = Instant::now();
-        player.make_resources(options.buffers, &options.only_buffers)?;
+        player.make_resources(options.buffers, &options.only_buffers).map_err(dump)?;
         step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref())?;
+        player.make_pipelines(options.shaders.as_deref()).map_err(dump)?;
         step("pipelines", &mut at);
-        player.make_descriptors()?;
+        player.make_descriptors().map_err(dump)?;
         step("descriptors", &mut at);
-        player.load_contents()?;
+        if let Some([budget, used, pc]) = player.memory() {
+            eprintln!("replay: before the contents: {used} MB of the card's memory used, budget {budget} MB; {pc} MB of the PC's");
+        }
+        player.load_contents().map_err(dump)?;
         step("contents", &mut at);
-        player.make_masters(options.buffers, options.restore)?;
+        player.make_masters(options.buffers, options.restore).map_err(dump)?;
         step("copies to restore from", &mut at);
         let steps: Vec<String> = steps
             .iter()
@@ -747,8 +763,12 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not resident, not
+        // zeroed. Not resident (0x800, `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT`):
+        // the host layer makes such memory resident itself when it uses it; a
+        // replay never does, so the card read memory that was not there and
+        // the first copy into it timed out (TDR) on a 4 GB card.
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -772,6 +792,17 @@ impl Player {
                 Alignment: h.alignment,
                 Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
             };
+            if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() && h.size >= 64 << 20 {
+                eprintln!(
+                    "replay: heap {} {} MB type {} cpu {} pool {} flags {:#x}",
+                    h.id,
+                    h.size >> 20,
+                    desc.Properties.Type.0,
+                    desc.Properties.CPUPageProperty.0,
+                    desc.Properties.MemoryPoolPreference.0,
+                    desc.Flags.0
+                );
+            }
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }
@@ -788,7 +819,13 @@ impl Player {
                 let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
-            let desc = gpu::to_desc(&r.desc);
+            let mut desc = gpu::to_desc(&r.desc);
+            // Heaps and committed resources are made without the sharing flags
+            // (`DROP`, among them `D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER`); a
+            // resource that still asks to be shared across adapters is refused
+            // there (E_INVALIDARG), as buffers over title memory opened in place
+            // were, and the frame then lost the card where it used them.
+            desc.Flags &= !D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
             let mut made: Option<ID3D12Resource> = None;
             let clear: Option<D3D12_CLEAR_VALUE> = r.clear.map(|c| {
                 // SAFETY: 20 bytes that were a clear value.
@@ -1367,9 +1404,11 @@ impl Player {
         // Batches of parts with their place in the buffer.
         let mut batches: Vec<Vec<(usize, u64)>> = vec![Vec::new()];
         let (mut at, mut most) = (0u64, 0u64);
+        // `VICTORY_REPLAY_TRACE=2`: one part a batch (with the trace, each waited for).
+        let one_each = std::env::var("VICTORY_REPLAY_TRACE").is_ok_and(|v| v == "2");
         for (i, (_, len, _)) in parts.iter().enumerate() {
             at = at.next_multiple_of(512);
-            if at + len > STAGING && at > 0 {
+            if (at + len > STAGING || one_each) && at > 0 {
                 batches.push(Vec::new());
                 at = 0;
             }
@@ -1436,6 +1475,12 @@ impl Player {
             let sent = worker.send(|l| copy(self, l, &list, &buffer));
             self.worker = worker;
             stagings[k].2 = sent?;
+            // `VICTORY_REPLAY_TRACE=1`: each batch waited for and named, to find
+            // the one that loses the card.
+            if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
+                self.worker.idle().with_context(|| format!("upload batch {n} of {}", batches.len()))?;
+                eprintln!("replay: upload batch {n} of {} ({} parts) done", batches.len(), batch.len());
+            }
         }
         self.worker.idle()?;
         Ok(())
@@ -1478,14 +1523,26 @@ impl Player {
                     list.ResourceBarrier(all);
                 }
             }
-        })?;
+        })
+        .context("barriers before the contents")?;
+        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
+            eprintln!("replay: {} + {} barriers before the contents done", early.len(), into.len());
+        }
         let file = File::open(self.folder.join("contents.bin"))?;
+        let trace = std::env::var_os("VICTORY_REPLAY_TRACE").is_some();
         self.upload(&textures, &file, |player, list, parts, staging| {
             for (c, len, at) in parts {
                 let Some(o) = player.objects.get(&c.res) else {
                     continue;
                 };
                 let r = &player.frame.resources[o.index];
+                if trace {
+                    eprintln!(
+                        "replay:   part res {} first {} count {} len {} -> {:?} {:?} dim {} {}x{}x{} fmt {} flags {:#x}",
+                        c.res, c.first, c.count, len, r.place, r.name, r.desc.dimension, r.desc.width,
+                        r.desc.height, r.desc.depth, r.desc.format, r.desc.flags
+                    );
+                }
                 // SAFETY: an open list; live resources.
                 unsafe {
                     if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {

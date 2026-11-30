@@ -323,11 +323,12 @@ static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::A
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    let object: ID3D12Pageable = object.cast()?;
+    prioritize(device, &object);
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
@@ -349,6 +350,57 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Tells the system which memory to move to the PC's last when the card's is
+/// over its budget (`VICTORY_RESIDENCY_PRIORITY`, on unless `0`): textures a
+/// frame draws into, uses as depth or lets shaders write (render targets,
+/// depth and shadow maps, unordered-access textures) get the top of `HIGH`; everything
+/// else keeps the default. On a 4 GB card the process stands over its budget,
+/// and the system then demotes memory by its own measure: a render target in
+/// the PC's memory costs every pass that touches it a trip over the bus, a
+/// texture read now and then costs only that read. Counted in
+/// [`PRIORITIZED`].
+fn prioritize(device: &ID3D12Device, object: &ID3D12Pageable) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let Ok(resource) = object.cast::<ID3D12Resource>() else {
+        return;
+    };
+    // SAFETY: a plain query of a live resource.
+    let desc = unsafe { resource.GetDesc() };
+    let drawn = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.Flags.0 & drawn.0 == 0 {
+        return;
+    }
+    static DEVICE1: std::sync::OnceLock<Option<ID3D12Device1>> = std::sync::OnceLock::new();
+    let Some(device1) = DEVICE1.get_or_init(|| device.cast::<ID3D12Device1>().ok()) else {
+        return;
+    };
+    // The top of the HIGH bucket: the system already gives render targets,
+    // depth and unordered-access textures HIGH by default, with their size in
+    // the low 16 bits to order them within it (D3D12 residency docs); plain HIGH
+    // would rank them under that default, top-of-bucket ranks them first.
+    let priority = D3D12_RESIDENCY_PRIORITY(D3D12_RESIDENCY_PRIORITY_HIGH.0 | 0xFFFF);
+    // SAFETY: a live object of the device's and one priority for it.
+    let set = unsafe { device1.SetResidencyPriority(1, &Some(object.clone()), &priority) };
+    let i = if set.is_ok() { 0 } else { 1 };
+    let n = PRIORITIZED[i].fetch_add(1, Ordering::Relaxed) + 1;
+    PRIORITIZED[2].fetch_add(desc.Width * u64::from(desc.Height), Ordering::Relaxed);
+    if n == 1 || n.is_multiple_of(2000) {
+        tracing::info!(
+            set = PRIORITIZED[0].load(Ordering::Relaxed),
+            refused = PRIORITIZED[1].load(Ordering::Relaxed),
+            "textures drawn into kept on the card first (VICTORY_RESIDENCY_PRIORITY): high residency priority"
+        );
+    }
+}
+
+/// Of [`prioritize`]: priorities set, refused, and the texels they cover.
+pub(crate) static PRIORITIZED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
@@ -969,6 +1021,24 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// `VICTORY_VRAM_BUDGET_MB`: a budget for the card's memory lower than the one
+/// the system gives (at least 2,048 MB), which [`Host::video_memory`] reports
+/// instead, so the texture queue, card copies of title buffers, render-target
+/// room and residency all keep under it. For a card whose budget leaves no
+/// headroom: on a 4 GB laptop card (budget 3,367 MB) the replay of a captured
+/// frame took 141 ms while the system moved memory over the budget and 43 ms
+/// once it held still. After Foxhound (readmet3xt-lab/foxhound, host.rs
+/// `vram_budget_cap`, GPL-3.0-or-later).
+pub(crate) fn vram_budget_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?;
+        let mb = mb.max(2048);
+        tracing::warn!(cap_mb = mb, "card memory budget capped (VICTORY_VRAM_BUDGET_MB)");
+        Some(mb << 20)
+    })
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -1079,6 +1149,11 @@ fn create() -> windows::core::Result<Host> {
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            // NVIDIA: the console's float forms that its hardware gives to the bit
+            // (`victory_shader::emit::host_float`, `VICTORY_HOST_FLOAT`).
+            let nvidia = crate::indirect::vendor(&device) == Some(0x10DE);
+            victory_shader::emit::set_host_nvidia(nvidia);
+            tracing::info!(nvidia, "host float forms for NVIDIA (VICTORY_HOST_FLOAT)");
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -2113,13 +2188,36 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
+    // Under pressure, but short of the commit limit, a floor of spare chunks
+    // stays: freeing every one each second made the list threads make new
+    // 4 MiB upload buffers and wait in `MakeResident` for them (170-270 ms of
+    // waits per 10 s per thread on an RTX 3050 Laptop 4 GB with 16 GB; a
+    // 192 MiB floor gave +34 % median FPS there: ImTaneax/VIctory-RTX3050-4gb,
+    // GPL-3.0-or-later). `VICTORY_SPARE_FLOOR_MB` (192; 0: free them all, as
+    // before).
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_SPARE_FLOOR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(192) << 20
+    });
+    let floor = if crate::residency::critical_commit() { 0 } else { floor };
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        if spare.kept.is_empty() || spare.bytes <= floor {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        let all = std::mem::take(&mut spare.kept);
+        let (mut kept, mut freed, mut bytes) = (Vec::new(), Vec::new(), 0u64);
+        for (chunk, size) in all {
+            if bytes + size <= floor {
+                bytes += size;
+                kept.push((chunk, size));
+            } else {
+                freed.push((chunk, size));
+            }
+        }
+        spare.kept = kept;
+        spare.bytes = bytes;
+        freed
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -5720,6 +5818,7 @@ impl Host {
         let mut batch = Batch::default();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
+        let prep_parts = PrepParts::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
@@ -5747,6 +5846,7 @@ impl Host {
             crate::watch::ask_once(&ranges);
             #[cfg(feature = "diagnostics")]
             split.part(0);
+            prep_parts.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -5771,6 +5871,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(1);
+        prep_parts.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
@@ -5794,6 +5895,7 @@ impl Host {
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
+        prep_parts.part(2);
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -5807,6 +5909,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(3);
+        prep_parts.part(3);
         stage.next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
@@ -5835,6 +5938,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
+        prep_parts.part(4);
         stage.next("submit: waiting for the heaps' records");
         drop(heaps_synced);
         // The slots that waited for a texture's host copy, before the
@@ -5842,6 +5946,7 @@ impl Host {
         crate::descriptor::make_waiting();
         #[cfg(feature = "diagnostics")]
         split.part(15);
+        prep_parts.part(5);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
@@ -7657,6 +7762,39 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// The submitting thread's preparing, in every build, by stage, in
+/// nanoseconds since the last frame line ([`PrepParts`]): finding and asking
+/// what the title wrote; putting its bytes under flights' writes; the lists'
+/// steps (refreshes, copies, fills); snapshots; copies in the card's memory
+/// and the declaring of shader writes; waiting for the heaps' records. The
+/// diagnostics build splits it finer ([`SPLIT`]).
+static PREP_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Counts into [`PREP_PARTS`]: each part is the time since the one before.
+struct PrepParts(std::cell::Cell<std::time::Instant>);
+
+impl PrepParts {
+    fn begin() -> PrepParts {
+        PrepParts(std::cell::Cell::new(std::time::Instant::now()))
+    }
+
+    fn part(&self, i: usize) {
+        let now = std::time::Instant::now();
+        PREP_PARTS[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Says [`PREP_PARTS`] per frame, and empties them.
+fn prep_parts_line(frames: f64) {
+    let ms: Vec<f64> = PREP_PARTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+    tracing::info!(
+        "preparing per frame by stage, the submitting thread: {:.1} ms finding and asking what the title wrote, {:.1} putting its \
+         bytes under flights' writes, {:.1} the lists' steps (refreshes, copies, fills), {:.1} snapshots, {:.1} copies in the \
+         card's memory and declared writes, {:.1} waiting for the heaps' records",
+        ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]
+    );
+}
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -8907,6 +9045,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        prep_parts_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
@@ -9558,6 +9697,9 @@ impl Host {
         // the first world frame in runs 179 to 185, and the memory line,
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
+        // A lower budget asked for (`VICTORY_VRAM_BUDGET_MB`): everything that
+        // sizes itself from the budget then leaves the system's rest free.
+        own.Budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -9592,6 +9734,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        own.Budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };

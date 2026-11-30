@@ -1873,10 +1873,52 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            let credit = crate::pool::texture_room();
+            // Free room inside texture blocks counts as room only while the
+            // card has real room too: near the budget the block that room is in
+            // may not hold the next texture, which then makes a new block over
+            // the budget ([`room_real`]).
+            if credit > 0 && room_real() && used + REAL_MARGIN > budget {
+                note_room_refused(used, budget, credit);
+                return false;
+            }
+            used.saturating_sub(credit) + crate::shadow::card_room_kept() + targets_room_kept()
                 < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
+    }
+}
+
+/// Real room [`room`] asks for before it credits free room inside texture
+/// blocks.
+#[cfg(windows)]
+const REAL_MARGIN: u64 = 256 << 20;
+
+/// Whether [`room`] credits free room inside texture blocks only while the
+/// card's memory in use is [`REAL_MARGIN`] under the budget
+/// (`VICTORY_ROOM_REAL=0`: always, as before). Before, a few MB free in each of
+/// many blocks counted as room right at the budget, a texture that fitted none
+/// of them made a new block, and the card went over its budget. After Foxhound
+/// (readmet3xt-lab/foxhound, resource.rs, GPL-3.0-or-later).
+#[cfg(windows)]
+fn room_real() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOM_REAL").is_none_or(|v| v != "0"))
+}
+
+/// Says the first refusal of [`room_real`] and then every 20,000th.
+#[cfg(windows)]
+fn note_room_refused(used: u64, budget: u64, credit: u64) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n % 20_000 == 0 {
+        tracing::info!(
+            used_mb = used >> 20,
+            budget_mb = budget >> 20,
+            block_room_mb = credit >> 20,
+            refusals = n + 1,
+            "texture room refused: free room in texture blocks not credited this near the budget (VICTORY_ROOM_REAL)"
+        );
     }
 }
 
@@ -2257,6 +2299,38 @@ fn log_vram_stats(memory: Option<[u64; 4]>) {
         targets_swept_mb = swept_mb,
         "vram breakdown (VICTORY_VRAM_STATS=1)"
     );
+}
+
+/// The GPU side's memory, by name, in bytes, for the memory report
+/// (`victory_hle::memreport`): the card's budget and use, then what this
+/// side keeps (most of it in host RAM: buffer copies, upload chunks,
+/// staging). Cheap: atomics and one DXGI query.
+#[cfg(windows)]
+pub fn memory_counters() -> Vec<(&'static str, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [budget, used, shared_budget, shared] =
+        crate::host::host().and_then(|h| h.video_memory()).unwrap_or_default();
+    let filled = KINDS[1].load(Relaxed);
+    let all_tex = HOST_TEXTURES[1].load(Relaxed);
+    let [pool_tex, pool_free, pool_stage] = crate::pool::block_mib();
+    let alive = |i: usize| crate::host::ALIVE[i].load(Relaxed);
+    vec![
+        ("vram_used", used),
+        ("vram_budget", budget),
+        ("vram_shared", shared),
+        ("vram_shared_budget", shared_budget),
+        ("tex_filled", filled),
+        ("tex_targets", all_tex.saturating_sub(filled)),
+        ("pool_tex", pool_tex << 20),
+        ("pool_free", pool_free << 20),
+        ("pool_stage", pool_stage << 20),
+        ("shadow_live", crate::shadow::live_bytes()),
+        ("card_buf_span", crate::shadow::live_span_bytes()),
+        ("card_before", crate::shadow::card_before_bytes()),
+        ("upload_scratch", alive(2)),
+        ("upload_spare", alive(4)),
+        ("upload_other", alive(7)),
+    ]
 }
 
 #[cfg(windows)]

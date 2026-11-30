@@ -465,8 +465,16 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    // `VICTORY_HOST_NVIDIA=1`: as for an NVIDIA card (waves of 32 lanes, the
+    // float forms of `VICTORY_HOST_FLOAT`); else as for an AMD RDNA card.
+    if std::env::var_os("VICTORY_HOST_NVIDIA").is_some_and(|v| v == "1") {
+        victory_shader::emit::set_host_max_wave(32);
+        victory_shader::emit::set_host_rdna(false);
+        victory_shader::emit::set_host_nvidia(true);
+    } else {
+        victory_shader::emit::set_host_max_wave(64);
+        victory_shader::emit::set_host_rdna(true);
+    }
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();

@@ -1557,9 +1557,23 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: a quarter of the logical cores
+/// (2 to 6), or `VICTORY_WIDE_THREADS` (1 to 16). The refreshes of a
+/// submission run on them; where title memory has been paged out, each piece
+/// waits for the disk, and more threads keep more of those reads going at once
+/// (an 8-core laptop with 16 GB: 4 by default, its refreshes some 1.7 GB/s
+/// for 29 MB a frame).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let n = asked.map_or_else(
+            || std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6),
+            |n| n.clamp(1, 16),
+        );
+        tracing::info!(threads = n, "threads kept for the host copies' refreshes (VICTORY_WIDE_THREADS)");
+        n
+    })
 }
 
 fn workers() -> &'static Workers {
