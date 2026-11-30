@@ -1,3 +1,41 @@
+# VIctory LITE IRON
+
+**IRON** is a fork of [vix0e0e/VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE) tuned and measured on an
+**RTX 3050 Ti Laptop (4 GB VRAM, PCIe 3.0 x8) + Ryzen 7 5800H + 16 GB RAM**, where memory movement (VRAM overflow,
+RAM paging), not shader work, limits the frame rate. On that laptop it went from about 4 FPS to a median of about
+7 FPS outdoors (peaks 10-15); results vary a lot by scene.
+
+### What IRON adds
+
+* **Launcher window** (`Launcher.cmd`): pick the game executable, the `victory.exe` build, a profile, the console
+  model and any `VICTORY_*` override; precompile shaders; capture a frame; each run prints a **benchmark summary**
+  (`launcher\bench-summary.ps1`, appended to `bench-history.csv` beside the log). The profile scripts take
+  `VICTORY_GAME_EXE`, `VICTORY_RUNNER`, `VICTORY_CONSOLE_MODEL` and `VICTORY_RUN_ARGS`.
+* **Memory for 4 GB cards and 16 GB RAM:**
+  * `VICTORY_VRAM_BUDGET_MB`: a lower VRAM budget everything sizes itself from; `VICTORY_ROOM_REAL`: free room inside
+    texture blocks counts only with real room left; best-fit placement in texture blocks (`VICTORY_POOL_BEST_FIT`);
+    these three after [Foxhound](https://github.com/readmet3xt-lab/foxhound) (GPL-3.0).
+  * Render targets, depth and unordered-access textures at the top of the HIGH residency priority
+    (`VICTORY_RESIDENCY_PRIORITY`).
+  * A 192 MiB floor of spare upload chunks under RAM pressure (`VICTORY_SPARE_FLOOR_MB`), after
+    [ImTaneax/VIctory-RTX3050-4gb](https://github.com/ImTaneax/VIctory-RTX3050-4gb) (GPL-3.0).
+  * `VICTORY_WIDE_THREADS`: more threads for refreshing host copies when title memory is paged out.
+* **Shaders on NVIDIA:** exact host forms of the console's max/min/med3 and legacy multiply (`VICTORY_HOST_FLOAT`,
+  after Foxhound): about -1.1 ms a frame in a replay, bit-identical on the card (`host_forms_give_what_the_spelled_out_ones_give`).
+* **Measuring:** `VICTORY_LOG_FILE` (the log to a file as well); a once-a-second split of the submitting thread's
+  preparing by stage; `VICTORY_MEM_REPORT=1` (RAM and VRAM by owner every 15 s, to
+  `%LOCALAPPDATA%\VIctory\memory`); `victory-profile.exe`, a sampling CPU profiler for a running `victory.exe`.
+* **Replay fixes** (diagnostics build): captures from 4 GB cards replay again (resources made resident; no
+  cross-adapter flag on heaps made without it), with step tracing (`VICTORY_REPLAY_TRACE`) and
+  `VICTORY_HOST_NVIDIA=1` for `--retranslate`.
+* Research notes in `docs/`: `research-memory.md`, `research-foxhound.md`, `research-forks.md`,
+  `research-bandwidth.md`, `plan-30fps.md`, `rhi-map.md`.
+
+Known: the game asserts with `VICTORY_DISPLAY_MODE=1280x720`; `VICTORY_INPLACE` and `VICTORY_PORT_CONSTANTS=0` were
+slower on this laptop.
+
+---
+
 # VIctory LITE
 
 A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (built on top of `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `fxceless/victory-fork`, `Belobug/VIctory-Belobug-AMD`, and `crossducking/RAZDA4A-XEN`) specifically tuned to run on **4 GB VRAM GPUs and 16 GB RAM** (tested on **NVIDIA GTX 1650 4 GB + Ryzen 5 5500 + 16 GB DDR4** with Windows 11 and an SSD pagefile).
@@ -51,6 +89,19 @@ $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
 # Or on 8 GB RAM systems (with a 32-40 GB SSD pagefile):
 .\Play-4GB-VRAM.cmd 8gb
 ```
+
+### Launcher window
+
+Double-click **`Launcher.cmd`** to choose things in a window instead of typing them:
+
+* **Game executable:** any `.exe` (remembers the last 10). It's passed to the profile scripts as `VICTORY_GAME_EXE`, so it doesn't have to be named `game_scarlett_master.exe`.
+* **victory.exe:** the build to run (**Build** runs `cargo build --release --locked -p victory`).
+* **Action:** run the game, precompile shaders, inspect the executable's imports, or show the resolved config.
+* **Profile:** `Play-4GB-VRAM.cmd`, `Play-4GB-VRAM.cmd 8gb`, `Play-VIctory.cmd`, or none.
+* **Console model** and **title arguments**.
+* **Variables:** every `VICTORY_*` default the profile sets, with an Override column, plus any variable you add.
+
+Settings are saved to `%LOCALAPPDATA%\VIctory\launcher.json`. Each launch writes the exact script it ran to `%LOCALAPPDATA%\VIctory\last-launch.cmd`, which you can run again without the window. The profile scripts also read `VICTORY_RUNNER` (another `victory.exe`), `VICTORY_CONSOLE_MODEL` (`series-s`/`series-x`) and `VICTORY_RUN_ARGS` (added after `--execute`) when they're set.
 
 **First launch (cold shader cache):** On a new PC, `%LOCALAPPDATA%\VIctory\cache-pareto` starts empty. The first launch translates and compiles shaders on the fly, which can show a **black screen (or missing bodies while audio/subtitles play) for several minutes** until Mesh Shaders finish compiling. Subsequent launches reuse the cache immediately. To precompile shaders ahead of time:
 
