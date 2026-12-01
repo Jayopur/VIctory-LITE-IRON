@@ -115,6 +115,15 @@ function Get-Settings {
       }
     } catch { Write-Warning "Ignoring unreadable $Settings : $_" }
   }
+  # A victory.exe saved by a launcher in another folder (an older release
+  # unzipped elsewhere) would run that release's emulator with this one's
+  # launcher: this folder's own, if it has one, instead.
+  if ($s.runner -ne $DefaultRunner -and (Test-Path -LiteralPath $DefaultRunner)) {
+    $full = try { [IO.Path]::GetFullPath($s.runner) } catch { '' }
+    if (-not $full -or -not $full.StartsWith([IO.Path]::GetFullPath($Repo).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+      $s.runner = $DefaultRunner
+    }
+  }
   if ($Actions -notcontains $s.action) { $s.action = $Actions[0] }
   if (-not $Profiles.Contains($s.profile)) { $s.profile = @($Profiles.Keys)[0] }
   if ($Consoles -notcontains $s.console) { $s.console = $Consoles[0] }
