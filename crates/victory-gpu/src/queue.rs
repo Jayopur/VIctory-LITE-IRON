@@ -565,6 +565,12 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
+/// `VICTORY_SKIP_QUEUE_KIND`: a measurement switch, see [`execute`].
+fn skip_kind() -> Option<u32> {
+    static KIND: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| std::env::var("VICTORY_SKIP_QUEUE_KIND").ok().and_then(|v| v.trim().parse().ok()))
+}
+
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
@@ -576,6 +582,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Measurement only (`VICTORY_SKIP_QUEUE_KIND=<kind>`, 2: the title's
+        // compute queue): that queue's lists are not run at all, so the
+        // card's time without them shows their share. The picture breaks.
+        if !this.is_null() && skip_kind() == Some(queue(this).kind) {
+            crate::list::tables_done(lists);
+            release_held(false);
+            return;
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;

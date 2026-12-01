@@ -919,6 +919,12 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         crate::book::root(gpu, len);
         return Some(gpu);
     }
+    if crate::host::root_cbv_gpu()
+        && shadow.written()
+        && let Some(gpu) = list.constants_on_card(&shadow, address, len)
+    {
+        return Some(gpu);
+    }
     list.fill_scratch(address as *const u8, len)
 }
 
@@ -4102,6 +4108,24 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // `VICTORY_ROOT_CBV_GPU=1`: a constant view of a title buffer
+                        // shaders write, whose host copy lies where the host can bind
+                        // it (256-byte aligned), reads that host copy itself: no fill
+                        // out of title memory on the CPU, which had to wait for every
+                        // flight in the air writing the buffer. The copy holds what
+                        // shaders wrote before it lands; the refresh brings the CPU's
+                        // writes. (Host copies are 64 KiB multiples: the 256-byte
+                        // view a small buffer needs lies in its own copy.)
+                        if crate::host::root_cbv_gpu()
+                            && let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                            && shadow.written()
+                            && shadow.gpu(address) % 256 == 0
+                        {
+                            shadow.refresh(list, address, u64::from(size));
+                            crate::host::CONSTANTS_ON_CARD.fetch_add(1, Ordering::Relaxed);
+                            host.constant_at(index, &shadow.buffer, shadow.gpu(address), size);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;

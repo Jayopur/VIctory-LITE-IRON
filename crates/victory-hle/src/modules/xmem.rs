@@ -1289,6 +1289,8 @@ pub extern "system" fn XMemMapPhysicalPages(
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    gather_census(base, &slices);
+    map_log::call('M', base, &pages);
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -1313,6 +1315,104 @@ pub extern "system" fn XMemMapPhysicalPages(
     address
 }
 
+/// `VICTORY_MAP_LOG=<file>`: every mapping call of the title, one line each:
+/// microseconds since the start, the kind (M: XMemMapPhysicalPages, S: one
+/// page of XMemMapPhysicalPagesScatter), the
+/// address, the pages, and the page tokens behind them as runs
+/// (`first+count`; 0: unmapped). Buffered, flushed every second.
+pub(crate) mod map_log {
+    use std::io::Write;
+    use std::sync::{LazyLock, Mutex};
+
+    static LOG: LazyLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = LazyLock::new(|| {
+        let path = std::env::var_os("VICTORY_MAP_LOG")?;
+        let file = std::fs::File::create(path).ok()?;
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if let Some(log) = LOG.as_ref() {
+                let _ = log.lock().unwrap_or_else(|e| e.into_inner()).flush();
+            }
+        });
+        Some(Mutex::new(std::io::BufWriter::with_capacity(4 << 20, file)))
+    });
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+
+    pub(crate) fn on() -> bool {
+        LOG.is_some()
+    }
+
+    pub(crate) fn call(kind: char, at: usize, tokens: &[usize]) {
+        let Some(log) = LOG.as_ref() else { return };
+        let mut runs = String::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            let first = tokens[i];
+            let mut n = 1;
+            // Tokens step by the runtime's frame count apart (`FRAMES`).
+            while i + n < tokens.len() && first != 0 && tokens[i + n] == first + n * super::FRAMES {
+                n += 1;
+            }
+            if !runs.is_empty() {
+                runs.push(' ');
+            }
+            runs.push_str(&format!("{first:#x}+{n}"));
+            i += n;
+        }
+        let t = START.elapsed().as_micros();
+        let _ = writeln!(log.lock().unwrap_or_else(|e| e.into_inner()), "{t}	{kind}	{at:#x}	{}	{runs}", tokens.len());
+    }
+}
+
+/// `VICTORY_GATHER_CENSUS=1`: what gathering the title's pages at mapping time
+/// would meet, logged every 10 s: mapping calls and pages; the views they
+/// take (runs of pages consecutive in one section: 1 per call if gathered);
+/// pages shown elsewhere already (aliases: cannot move); pages already
+/// committed (hold bytes: a move copies them); calls of 16+ pages.
+static GATHER: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+/// Scatter calls (one page an address) and their pages, since the start.
+static GATHER_SCATTER: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+fn gather_census(base: usize, slices: &[Option<Slice>]) {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_GATHER_CENSUS").is_some_and(|v| v == "1"));
+    if !*ON {
+        return;
+    }
+    let _ = base;
+    let mut runs = 0;
+    let mut prev: Option<&Slice> = None;
+    for s in slices.iter().flatten() {
+        if !prev.is_some_and(|p| Arc::ptr_eq(&p.section, &s.section) && p.index + 1 == s.index) {
+            runs += 1;
+        }
+        prev = Some(s);
+    }
+    let (aliased, committed) = {
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        slices.iter().flatten().fold((0, 0), |(a, c), s| {
+            let held = s.section.committed[s.index / 64].load(Ordering::Relaxed) >> (s.index % 64) & 1 != 0;
+            (a + usize::from(!shown.at(s).is_empty()), c + usize::from(held))
+        })
+    };
+    GATHER[0].fetch_add(1, Ordering::Relaxed);
+    GATHER[1].fetch_add(slices.len(), Ordering::Relaxed);
+    GATHER[2].fetch_add(runs, Ordering::Relaxed);
+    GATHER[3].fetch_add(aliased, Ordering::Relaxed);
+    GATHER[4].fetch_add(committed, Ordering::Relaxed);
+    GATHER[5].fetch_add(usize::from(slices.len() >= 16), Ordering::Relaxed);
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    let now = START.elapsed().as_millis() as usize;
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 10_000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let g: Vec<usize> = GATHER.iter().map(|g| g.load(Ordering::Relaxed)).collect();
+        tracing::warn!(
+            calls = g[0], pages = g[1], views = g[2], aliased = g[3], committed = g[4], calls_16_plus = g[5],
+            scatter_calls = GATHER_SCATTER[0].load(Ordering::Relaxed), scatter_pages = GATHER_SCATTER[1].load(Ordering::Relaxed),
+            "page mapping census since the start (VICTORY_GATHER_CENSUS): views is what the pages take now, one a call if gathered"
+        );
+    }
+}
+
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
@@ -1324,6 +1424,15 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
+    GATHER_SCATTER[0].fetch_add(1, Ordering::Relaxed);
+    GATHER_SCATTER[1].fetch_add(n, Ordering::Relaxed);
+    if map_log::on() {
+        for i in 0..n {
+            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+            let (a, p) = unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) };
+            map_log::call('S', a, &[p]);
+        }
+    }
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
@@ -1988,6 +2097,7 @@ pub struct WorkingSet {
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
 pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+    crate::runtime::trace_device_read("memory statistics");
     if out.is_null() {
         return 0;
     }

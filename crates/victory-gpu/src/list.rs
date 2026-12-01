@@ -250,11 +250,46 @@ fn pools() -> bool {
 
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
+/// A list of ours given another kind (`crate::list::thin`'s lists are used
+/// again for any): its host list made one of that kind if it is not, closed.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+pub(crate) fn match_kind(this: This) {
+    let compute = compute_of(this);
+    // SAFETY: one of our lists, not recording and not in a submission.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.as_ref().is_some_and(|h| h.compute != compute)
+        && let Some(fresh) = fresh_list(compute)
+    {
+        fresh.close();
+        // The other kind goes back to the pool, reset, for the next list of
+        // that kind (made anew each time, lists cost 15 ms a frame more).
+        if let Some(old) = list.host.replace(fresh) {
+            // Pooled lists are reset (open), as `recycle` leaves them.
+            old.reset();
+            let bytes = old.scratch_kept();
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                idle.0.push(Idle(old, bytes));
+                idle.1 += bytes;
+            }
+        }
+    }
+}
+
+/// Whether list `this` (one of ours) gets a compute list of ours.
+#[cfg(windows)]
+fn compute_of(this: This) -> bool {
+    // SAFETY: one of our lists, alive while the caller holds it.
+    crate::host::compute_for(unsafe { (*this.cast::<List>()).kind })
+}
+
+#[cfg(windows)]
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
+        // One of the kind asked for (direct or compute: `crate::host::compute_queue`).
+        let at = idle.0.iter().rposition(|Idle(list, _)| list.compute == compute);
+        let taken = at.map(|i| idle.0.swap_remove(i));
         if let Some(Idle(_, bytes)) = &taken {
             idle.1 -= bytes;
         }
@@ -262,7 +297,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_of(compute).ok()),
     }
 }
 
@@ -326,7 +361,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(crate::host::compute_for(list.kind)) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -403,7 +438,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list(compute_of(this)) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
@@ -475,7 +510,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list(compute_of(this)) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
@@ -606,7 +641,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list_of(crate::host::compute_for(kind)) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -2218,7 +2253,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list(crate::host::compute_for(list.kind)) else {
             return;
         };
         current.close();

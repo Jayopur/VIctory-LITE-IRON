@@ -41,6 +41,22 @@ RAM paging), not shader work, limits the frame rate. On that laptop it went from
   `VICTORY_PIN_MB=<n>` (the hottest windows' pages locked in RAM, up to n MB; a few hundred at most): both off by
   default until measured. A fault census of the test laptop found ~44 % of the title pages being copied and ~40 % of
   the copies' pages out of memory.
+* **VIctory LITE Steel** (`Steel.cmd`): the launcher redone. Dark steel theme; Play (game, mode, PLAY, a system check
+  that warns when something else is using the GPU or RAM), Tuning (the measured switches with what each did, then every
+  variable), Benchmarks (`bench-history.csv`, and a 7-minute unattended run), Tools. Same settings file and launch
+  scripts as `Launcher.cmd`, which stays.
+* `VICTORY_ROOT_CBV_GPU=1` (off by default): draw constants of buffers the GPU itself wrote are read from the GPU's copy
+  (constant views bound to it; unaligned root constants copied on the card in the list) instead of being filled from
+  title memory by the CPU, which had to wait for every flight in the air. Measured: the CPU's waits for the GPU went
+  to zero, the worst 10 % of frames from ~2 to 3.7 FPS; the median stayed ~7.5 FPS, the GPU now being the limit.
+* `VICTORY_PORT_HIGH=1` (off by default): title buffers and windows above 4 GiB are read by the card where the title
+  has them (each over exactly its own pages, in a view of ours of the section) instead of through a host copy; the big
+  buffers kept in the card's memory stay there. The driver locks opened pages in RAM, so `VICTORY_INPLACE_MB` (4096)
+  caps it. Measured on the test laptop: only ~10 % of asks could go in place (~320 MB; the rest are the title's
+  pages scattered over a section, and one heap cannot span several views: `card_opens_a_heap_over_views_side_by_side`),
+  no frame-rate change: leave it off. `VICTORY_CARD_PROBE_MB=<n> cargo test -p victory-gpu card_probe_costs` measures the opening costs on the
+  PC's own card. `VICTORY_TRACE_DEVICE=1` logs the title's call stacks where it reads the console type (it picks its
+  heap pools by console type; Series S is already the smallest).
 
 Known: the game asserts with `VICTORY_DISPLAY_MODE=1280x720`; `VICTORY_INPLACE` and `VICTORY_PORT_CONSTANTS=0` were
 slower on this laptop.

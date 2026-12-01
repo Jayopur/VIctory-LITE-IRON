@@ -40,6 +40,9 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    /// With [`compute_queue`]: the host compute queue, and the lines between it
+    /// and `queue` ([`Host::send`]).
+    compute: Option<ComputeQueue>,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -922,6 +925,13 @@ fn card_clock_line(frames: f64, ms: f64) {
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    if compute_queue() {
+        let [followed, free, ended, on_card] = [0, 1, 2, 3].map(|i| COMPUTE_RUNS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::warn!(
+            "compute queue per frame (VICTORY_COMPUTE_QUEUE): {:.1} lists sent; runs of them {free:.1} not waited for, {followed:.1} waited for as more of the submission followed, {ended:.1} waited for at a part's end; {on_card:.1} title waits met on the card",
+            COMPUTE_SENT.swap(0, Ordering::Relaxed) as f64 / frames
+        );
+    }
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -1165,6 +1175,29 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let compute = if compute_queue() {
+            let made = (|| -> windows::core::Result<ComputeQueue> {
+                Ok(ComputeQueue {
+                    queue: device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })?,
+                    done: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                    ready: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                    counts: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+                    marks: Mutex::default(),
+                })
+            })();
+            match made {
+                Ok(c) => {
+                    tracing::warn!("the title's compute lists run on a host compute queue (VICTORY_COMPUTE_QUEUE=1)");
+                    Some(c)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host compute queue: one queue for everything");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1188,6 +1221,7 @@ fn create() -> windows::core::Result<Host> {
             device,
             queue,
             fence,
+            compute,
             submitted: Mutex::new(0),
             event,
             rtvs,
@@ -1370,6 +1404,8 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
+    /// A compute list, run on the host compute queue (`compute_queue`).
+    pub(crate) compute: bool,
     allocator: ID3D12CommandAllocator,
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -1416,6 +1452,12 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// The pair of timestamps its run is timed with since its last reset
+    /// (`crate::cardmeter`), or none.
+    meter: AtomicU32,
+    /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
+    /// last, open until the next one is bound or the list closes.
+    pipeline_meter: AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1426,6 +1468,191 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+}
+
+/// The host compute queue ([`compute_queue`]) and its two fences: `ready`,
+/// set on the direct queue when what a compute list needs before it (its
+/// prelude, earlier lists) has run; `done`, set on the compute queue when
+/// the list has. `counts`: the last value of each.
+pub(crate) struct ComputeQueue {
+    queue: ID3D12CommandQueue,
+    done: ID3D12Fence,
+    ready: ID3D12Fence,
+    counts: [std::sync::atomic::AtomicU64; 2],
+    /// Stage two (`VICTORY_COMPUTE_QUEUE=2`): submissions whose last compute
+    /// lists the direct queue did not wait for, by their number, with the
+    /// `done` value that says those lists have run. Oldest first.
+    marks: Mutex<std::collections::VecDeque<(u64, u64)>>,
+}
+
+impl Host {
+    /// Ticks a second of the direct queue's clock (`crate::cardmeter`).
+    pub(crate) fn timestamp_frequency(&self) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1).max(1)
+    }
+
+    /// Sends `lists` to the card in order: on the direct queue, but each
+    /// compute list ([`HostList::compute`]) on the compute queue, behind what
+    /// the direct queue was sent before it (a wait for `ready`), and the
+    /// direct queue goes on behind it (a wait for `done`). Stage one of
+    /// [`compute_queue`]: the same order as one queue, on two.
+    ///
+    /// SAFETY: closed lists of this device, as for `ExecuteCommandLists`.
+    ///
+    /// Stage two (`VICTORY_COMPUTE_QUEUE=2`), with `last` (nothing of the
+    /// submission follows `lists`): when compute lists end it, the direct
+    /// queue does not wait for them; their `done` value is given back, for
+    /// [`Host::mark`] once the submission has its number.
+    unsafe fn send(&self, lists: &[Option<ID3D12CommandList>], last: bool) -> Option<u64> {
+        let Some(c) = &self.compute else {
+            // SAFETY: the caller's.
+            unsafe { self.queue.ExecuteCommandLists(lists) };
+            return None;
+        };
+        let mut unsynced = None;
+        // Level 3: a wait of a title queue met on the card ([`gpu_wait`]): the
+        // direct queue waits for those compute lists first.
+        let need = GPU_WAIT.swap(0, Ordering::Relaxed);
+        if need > 0 {
+            // SAFETY: our queue and fence.
+            if unsafe { self.queue.Wait(&c.done, need) }.is_ok() {
+                COMPUTE_RUNS[3].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let is_compute = |l: &Option<ID3D12CommandList>| {
+            // SAFETY: a live list.
+            l.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        };
+        let mut from = 0;
+        let mut i = 0;
+        while i < lists.len() {
+            if !is_compute(&lists[i]) {
+                i += 1;
+                continue;
+            }
+            let mut to = i + 1;
+            while to < lists.len() && is_compute(&lists[to]) {
+                to += 1;
+            }
+            let ready = c.counts[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let done = c.counts[1].fetch_add(1, Ordering::Relaxed) + 1;
+            // SAFETY: the caller's lists; our queues and fences.
+            let sent = unsafe {
+                if from < i {
+                    self.queue.ExecuteCommandLists(&lists[from..i]);
+                }
+                self.queue
+                    .Signal(&c.ready, ready)
+                    .and_then(|()| c.queue.Wait(&c.ready, ready))
+                    .map(|()| c.queue.ExecuteCommandLists(&lists[i..to]))
+                    .and_then(|()| c.queue.Signal(&c.done, done))
+                    .and_then(|()| {
+                        if last && to == lists.len() && compute_level() >= 2 {
+                            COMPUTE_RUNS[1].fetch_add(1, Ordering::Relaxed);
+                            unsynced = Some(done);
+                            Ok(())
+                        } else {
+                            COMPUTE_RUNS[if to == lists.len() { 2 } else { 0 }].fetch_add(1, Ordering::Relaxed);
+                            self.queue.Wait(&c.done, done)
+                        }
+                    })
+            };
+            if let Err(e) = sent {
+                fail(format_args!("compute lists could not be sent in line ({e})"));
+            }
+            COMPUTE_SENT.fetch_add((to - i) as u64, Ordering::Relaxed);
+            from = to;
+            i = to;
+        }
+        if from < lists.len() {
+            // SAFETY: the caller's.
+            unsafe { self.queue.ExecuteCommandLists(&lists[from..]) };
+        }
+        unsynced
+    }
+
+    /// Level 3: the highest `done` value of compute lists sent and not yet run
+    /// that the direct queue was not made to wait for, if any.
+    pub(crate) fn compute_outstanding(&self) -> Option<u64> {
+        let c = self.compute.as_ref()?;
+        // SAFETY: a plain query.
+        let done = unsafe { c.done.GetCompletedValue() };
+        let marks = c.marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.iter().map(|&(_, m)| m).max().filter(|&m| m > done)
+    }
+
+    /// Submission `number` sent compute lists the direct queue does not wait
+    /// for, run when `done` reaches `mark`.
+    fn mark(&self, number: u64, mark: Option<u64>) {
+        if let (Some(c), Some(mark)) = (&self.compute, mark) {
+            c.marks.lock().unwrap_or_else(|e| e.into_inner()).push_back((number, mark));
+        }
+    }
+
+    /// The last submission the card has run all of: the direct fence's
+    /// value, held back to before the first submission whose compute lists
+    /// have not run ([`Host::mark`]).
+    pub(crate) fn finished(&self) -> u64 {
+        // SAFETY: plain queries.
+        let direct = unsafe { self.fence.GetCompletedValue() };
+        let Some(c) = &self.compute else { return direct };
+        let done = unsafe { c.done.GetCompletedValue() };
+        let mut marks = c.marks.lock().unwrap_or_else(|e| e.into_inner());
+        while marks.front().is_some_and(|&(_, m)| m <= done) {
+            marks.pop_front();
+        }
+        match marks.front() {
+            Some(&(n, _)) if n <= direct => n - 1,
+            _ => direct,
+        }
+    }
+
+    /// After a wait on the direct fence for submission `number`: waits too
+    /// for the compute lists of submissions up to it ([`Host::mark`]), on
+    /// `event`.
+    fn wait_compute(&self, number: u64, event: HANDLE) {
+        let Some(c) = &self.compute else { return };
+        let mark = c.marks.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|&&(n, _)| n <= number).map(|&(_, m)| m).max();
+        if let Some(mark) = mark {
+            // SAFETY: our fence and the caller's event.
+            unsafe {
+                if c.done.GetCompletedValue() < mark && c.done.SetEventOnCompletion(mark, event).is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
+            }
+        }
+    }
+}
+
+/// Root constant buffers copied on the card (`HostList::constants_on_card`)
+/// since the start.
+pub(crate) static CONSTANTS_ON_CARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_ROOT_CBV_GPU=1`: see `HostList::constants_on_card`.
+pub(crate) fn root_cbv_gpu() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_CBV_GPU").is_some_and(|v| v == "1"))
+}
+
+/// Compute lists sent on the compute queue since the start.
+pub(crate) static COMPUTE_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Runs of compute lists since the last frame line: the direct queue waited
+/// for them as more of the submission followed; did not wait (stage two);
+/// waited though they ended their part (a later part of the submission, or
+/// stage one).
+pub(crate) static COMPUTE_RUNS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Level 3: the `done` value the direct queue waits for before what it is
+/// sent next (0: none).
+static GPU_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Level 3 (`VICTORY_COMPUTE_QUEUE=3`): a title queue's wait for a fence that
+/// compute lists in the air will set is met on the card: what the queue is
+/// given next waits there, on the direct queue, for `mark`.
+pub(crate) fn gpu_wait(mark: u64) {
+    GPU_WAIT.fetch_max(mark, Ordering::Relaxed);
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3063,6 +3290,25 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
 }
 
+/// A fill of upload memory waits for flights: what it reads, the declared
+/// write of a flight it lies in, and whose that write is (logged sparsely).
+fn log_fill_block(written: &[(usize, usize)], src: usize, len: usize) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n >= 16 && !n.is_power_of_two() {
+        return;
+    }
+    let hit = written.iter().find(|w| w.0 < src + len && src < w.1).copied().unwrap_or((0, 0));
+    let owner = crate::shadow::in_buffer(src as u64, len as u64).map(|(s, l)| format!("title buffer {s:#x}+{l:#x}")).unwrap_or_else(|| "outside buffers".to_owned());
+    let declared_owner = crate::shadow::in_buffer(hit.0 as u64, 1).map(|(s, l)| format!("title buffer {s:#x}+{l:#x}")).unwrap_or_else(|| "outside buffers".to_owned());
+    tracing::warn!(
+        n, read = format_args!("{src:#x}+{len}"), read_in = %owner,
+        declared_write = format_args!("{:#x}..{:#x}", hit.0, hit.1), declared_kb = (hit.1 - hit.0) >> 10, declared_in = %declared_owner,
+        flights_writes = written.len(),
+        "a fill of upload memory waits for flights: it reads what a flight in the air is declared to write"
+    );
+}
+
 /// Diagnostics: the waits for flights, by what waited, why it was not done
 /// on the card ([`card_steps`]), its bytes, and the declared write it lies
 /// in (start, bytes).
@@ -3232,6 +3478,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if read_blocked(written, src, len) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
+                            log_fill_block(written, src, len);
                             #[cfg(feature = "diagnostics")]
                             blame("a fill of upload memory", written, src, len);
                         }
@@ -3276,7 +3523,25 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
             }
         }
     }
-    (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
+    let read = !placed.is_empty() && place::read_by(runs, placed.clone());
+    if read && count {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n < 12 || n.is_power_of_two() {
+            let bytes: usize = placed.iter().map(|(a, b)| b - a).sum();
+            // The declared write of a flight in the air that the first copy lies in.
+            let (p0, p1) = placed[0];
+            let hit = written.iter().find(|w| w.0 < p1 && p0 < w.1).copied().unwrap_or((0, 0));
+            let owner = crate::shadow::in_buffer(p0 as u64, 1).map(|(s, l)| format!("{s:#x}+{l:#x}")).unwrap_or_else(|| "a window outside buffers".to_owned());
+            tracing::warn!(
+                n, copies = placed.len(), bytes, first = format_args!("{p0:#x}"),
+                declared_write = format_args!("{:#x}..{:#x}", hit.0, hit.1), declared_mb = (hit.1 - hit.0) >> 20,
+                in_buffer = %owner,
+                "a submission waits for flights: a later step reads what a copy at its place writes, where flights in the air write too"
+            );
+        }
+    }
+    read.then_some(WHY_READ)
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -3556,6 +3821,7 @@ fn late_helper() {
                 WaitForSingleObject(event, INFINITE);
             }
         }
+        host.wait_compute(target, event);
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
             // Something newer went up meanwhile: the card is waited for
@@ -3685,7 +3951,7 @@ fn relay_worker() {
                     })
                     .collect();
                 // SAFETY: a plain query.
-                let completed = unsafe { host.fence.GetCompletedValue() };
+                let completed = host.finished();
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -3718,6 +3984,7 @@ fn relay_worker() {
                         WaitForSingleObject(event, INFINITE);
                     })
                 };
+                host.wait_compute(target, event);
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -4262,11 +4529,16 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_of(false)
+    }
+
+    /// A new list, open for recording; a compute list with `compute`.
+    pub(crate) fn new_list_of(&self, compute: bool) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list(compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -4305,15 +4577,16 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list(&self, compute: bool) -> windows::core::Result<HostList> {
+        let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = self
                 .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                .CreateCommandAllocator(kind)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                kind,
                 &allocator,
                 None,
             )?;
@@ -4345,6 +4618,7 @@ impl Host {
                 );
             }
             Ok(HostList {
+                compute,
                 allocator,
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
@@ -4361,6 +4635,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                meter: AtomicU32::new(u32::MAX),
+                pipeline_meter: AtomicU32::new(u32::MAX),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5584,6 +5860,7 @@ impl Host {
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
                             WaitForSingleObject(self.event, INFINITE);
+                            self.wait_compute(*submitted, self.event);
                             stood(waiting);
                             working(true);
                         }
@@ -5974,11 +6251,14 @@ impl Host {
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
+                let mut mark = None;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    mark = self.send(&lists[from..to], to == lists.len()).or(mark);
                     from = to;
                 }
-                self.queue.Signal(&self.fence, *submitted)
+                let signalled = self.queue.Signal(&self.fence, *submitted);
+                self.mark(*submitted, mark);
+                signalled
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -6030,12 +6310,13 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                let mark = self.send(group, i + 1 == groups.len());
                 self.card_sent();
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                self.mark(*submitted, mark);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -6044,6 +6325,7 @@ impl Host {
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
                         WaitForSingleObject(self.event, INFINITE);
+                        self.wait_compute(*submitted, self.event);
                         stood(started);
                         working(true);
                     }
@@ -6533,6 +6815,12 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
+        crate::cardmeter::end_named(
+            &self.list,
+            crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
+            &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
+        );
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -6607,6 +6895,8 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        // The list is open and empty: its run is timed from here (`crate::cardmeter`).
+        self.meter.store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -6644,6 +6934,7 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        let wanted = if self.compute { compute_legal(wanted) } else { wanted };
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -6667,6 +6958,7 @@ impl HostList {
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
+        let wanted = if self.compute { compute_legal(wanted) } else { wanted };
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -7078,6 +7370,12 @@ impl HostList {
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
+        drop(pipelines);
+        if crate::cardmeter::pipelines() {
+            // The pipeline before it ends here on the card's clock.
+            crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
+            self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
+        }
     }
 
     /// The list binds a pipeline: it and its root signature are kept until
@@ -7143,6 +7441,34 @@ impl HostList {
         self.defer_fill(to, src, len as usize);
         self.deferred().filled.insert(key, gpu);
         Some(gpu)
+    }
+
+    /// `VICTORY_ROOT_CBV_GPU=1`: a root constant buffer the console reads at an
+    /// address the host cannot bind (not 256-byte aligned), of a title buffer
+    /// shaders write, is copied on the card at its place in the list, out of
+    /// the buffer's host copy into memory of its own, instead of out of title
+    /// memory on the CPU at submission. The CPU's fill had to wait for every
+    /// flight in the air whose shaders write the buffer (and a copy at its place
+    /// earlier in the same list wrote it too, which card steps cannot put in
+    /// front): 45-80 ms a frame. The host copy holds what shaders wrote before
+    /// it lands, and what earlier commands of this list put there, in order.
+    /// The bytes go after a full barrier, and the draw reads them after another.
+    pub(crate) fn constants_on_card(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64) -> Option<u64> {
+        let host = host()?;
+        shadow.refresh(self, address, len);
+        let size = len.max(1).next_multiple_of(256);
+        let (buffer, _) = host.shared_buffer(size)?;
+        name(&buffer, || format!("root constants of {address:#x}+{len:#x} copied on the card"));
+        self.deferred().hold_upload(buffer.clone(), size);
+        // SAFETY: live buffers; the range lies in the host copy; an open list.
+        unsafe {
+            let from = shadow.gpu(address) - shadow.buffer.GetGPUVirtualAddress();
+            place::wait_for_all(host, &self.list);
+            self.list.CopyBufferRegion(&buffer, 0, &shadow.buffer, from, len);
+            place::wait_for_all(host, &self.list);
+            CONSTANTS_ON_CARD.fetch_add(1, Ordering::Relaxed);
+            Some(buffer.GetGPUVirtualAddress())
+        }
     }
 
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
@@ -9151,6 +9477,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        crate::cardmeter::collect();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -9190,6 +9517,7 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
+        crate::cardmeter::line(frames);
         rec::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
@@ -9807,6 +10135,41 @@ pub(crate) fn legal_state(texture: &ID3D12Resource, state: u32) -> u32 {
 }
 
 /// [`legal_state`] for a texture with resource flags `flags`.
+/// `VICTORY_COMPUTE_QUEUE=1`: the title's compute lists are compute lists of
+/// ours, run on a host compute queue beside the direct one (the console
+/// runs its compute queue beside its graphics queue). Off: one direct queue
+/// for everything, as before (decision 0007).
+pub(crate) fn compute_queue() -> bool {
+    compute_level() >= 1
+}
+
+/// `VICTORY_COMPUTE_QUEUE`: 0 (unset) off; 1 the compute queue in the same
+/// order as one queue (the direct queue waits for each run of compute
+/// lists); 2 the direct queue does not wait for the compute lists that end a
+/// submission, so what follows runs beside them; what a submission is done
+/// means waits for both queues ([`Host::finished`]).
+pub(crate) fn compute_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| std::env::var("VICTORY_COMPUTE_QUEUE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// A title list of `kind` gets a compute list of ours ([`compute_queue`]).
+pub(crate) fn compute_for(kind: u32) -> bool {
+    kind == D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32 && compute_queue()
+}
+
+/// A host state as a compute list may name it: no pixel-shader, render
+/// target, depth, stream-out or resolve bits; nothing left is the common
+/// state.
+pub(crate) fn compute_legal(state: u32) -> u32 {
+    // Constant buffer, unordered access, non-pixel shader resource,
+    // indirect argument, copy destination and source, acceleration structure.
+    const LEGAL: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+    let kept = state & LEGAL;
+    // Unordered access goes with no read state.
+    if kept & 0x8 != 0 { 0x8 } else { kept }
+}
+
 pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
     // (flag, set or clear forbids, state bits): render target, unordered
     // access, depth, denied shader resource.

@@ -195,17 +195,34 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     if copies.is_empty() {
         return false;
     }
+    let hit = |what: usize, from: usize, to: usize, w: &Writer| {
+        COPIED_READ[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n = COPIED_READ[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 12 || n.is_power_of_two() {
+            tracing::warn!(
+                what = ["a refresh of another copy", "a step of ours on the CPU", "a movie plane"][what],
+                read = format_args!("{from:#x}..{to:#x}"),
+                written = format_args!("{:#x}..{:#x}", w.from, w.to),
+                "a submission waits for flights: it reads title memory a copy on the card in the air writes"
+            );
+        }
+        true
+    };
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
+                .find(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow)))
+                .is_some_and(|w| hit(0, *at, *at + *len, w)),
+            Step::Host(_, (from, to)) => copies.iter().find(|w| w.from < *to && *from < w.to).is_some_and(|w| hit(1, *from, *to, w)),
+            Step::Plane((at, len), _) => copies.iter().find(|w| w.from < at.saturating_add(*len) && *at < w.to).is_some_and(|w| hit(2, *at, at.saturating_add(*len), w)),
             _ => false,
         })
     })
 }
+
+/// [`copied_read`]'s finds by kind since the start, then all of them.
+pub(super) static COPIED_READ: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What a step of a submission does to title memory, as the plan sees it.
 /// `asked`: flights in the air stop it from being done on the CPU now.
@@ -680,7 +697,18 @@ impl Host {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
+                // Why, by reason, logged sparsely (each reason its own count).
+                static WHY: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+                let n = {
+                    let mut w = WHY.lock().unwrap_or_else(|e| e.into_inner());
+                    match w.iter_mut().find(|e| e.0 == why) {
+                        Some(e) => { e.1 += 1; e.1 }
+                        None => { w.push((why, 1)); 1 }
+                    }
+                };
+                if n <= 4 || n.is_power_of_two() {
+                    tracing::warn!(n, why, "card steps refused a submission: it waits for flights instead");
+                }
                 None
             }
         }

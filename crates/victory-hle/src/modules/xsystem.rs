@@ -103,6 +103,7 @@ fn text(s: &str) -> [u8; 64] {
 /// A struct this large comes back through the caller's buffer, whose
 /// address is also the return value.
 extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
+    crate::runtime::trace_device_read("analytics info (device form)");
     let info = AnalyticsInfo {
         os: OS,
         hosting_os: OS,
@@ -256,6 +257,7 @@ mod device_type {
             data.cast::<u32>()
                 .write_unaligned(console_mode(console::current()));
         }
+        crate::runtime::trace_device_read("registry console mode");
         tracing::debug!(console = console::current().name(), "device type read");
         SUCCESS
     }

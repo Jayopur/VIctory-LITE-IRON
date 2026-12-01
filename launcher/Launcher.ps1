@@ -13,7 +13,7 @@
   -SettingsFile <path> uses another settings file (for testing).
   -Snapshot <file.png> renders the window to a PNG and closes it (for testing).
 #>
-param([switch]$DryRun, [string]$SettingsFile, [string]$Snapshot)
+param([switch]$DryRun, [string]$SettingsFile, [string]$Snapshot, [switch]$CoreOnly)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -231,6 +231,9 @@ function Start-Script([string]$text, [string]$path) {
   [IO.File]::WriteAllText($path, $text, [Text.Encoding]::Default)
   Start-Process -FilePath $env:ComSpec -ArgumentList '/c', "`"$path`"" -WorkingDirectory $Repo | Out-Null
 }
+
+# -CoreOnly: only the settings and script functions above (Steel.ps1 dot-sources them).
+if ($CoreOnly) { return }
 
 if ($DryRun) {
   $r = New-LaunchScript (Get-Settings)

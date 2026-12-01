@@ -108,12 +108,93 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
 }
 
+/// `VICTORY_PORT_HIGH`: `1` also puts title memory above 4 GiB in place,
+/// each title buffer or window over exactly its own pages, opened in our
+/// view of the whole section (`crate::inplace::beside`), or over the
+/// title's own pages if they are private memory committed whole. No host
+/// copy is made, kept or refreshed for it.
+///
+/// What it costs, measured on an RTX 3050 Ti laptop: the driver locks every
+/// opened page into the PC's memory while the heap stands (1 GB opened, 1
+/// GB of working set), and the card reads it at the speed it reads today's
+/// copies (6.4 GB/s). The pages placed are ones the title wrote and the
+/// copy held a second time, so the PC's memory goes down by the copies'
+/// bytes. Capped by `VICTORY_INPLACE_MB` (4096) in place at once.
+pub(crate) fn high() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_HIGH").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Since the start, for title memory above 4 GiB: placed over a section's
+/// pages, placed over private pages, then refused: not one run of a
+/// section nor private memory committed whole, pages not committed, by the
+/// host, over the cap.
+static HIGH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`high`]'s placement of `[start, start + len)`, above 4 GiB.
+fn place_high(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if !high() || start < LOW || len == 0 {
+        return None;
+    }
+    if !crate::inplace::room(len) {
+        HIGH[5].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let host = crate::host::host()?;
+    let at = start & !(K64 - 1);
+    let bytes = (start + len).next_multiple_of(K64) - at;
+    let got = match crate::inplace::beside(at as usize, bytes as usize) {
+        Some(ours) => {
+            if !committed(ours, bytes as usize) {
+                HIGH[3].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            crate::inplace::open(&host.device, crate::inplace::From::Part(ours, bytes as usize))
+                .and_then(|heap| Ok((crate::inplace::place(&host.device, &heap, 0, bytes)?, heap)))
+                .map(|placed| (placed, 0))
+        }
+        None if crate::inplace::cover(at as usize, bytes as usize) == crate::inplace::Cover::None => {
+            match crate::inplace::place_part(&host.device, start, len) {
+                Ok(placed) => {
+                    HIGH[1].fetch_add(1, Ordering::Relaxed);
+                    crate::inplace::counted(window, len);
+                    return Some(placed);
+                }
+                Err(None) => {
+                    HIGH[2].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                Err(Some(e)) => Err(e),
+            }
+        }
+        None => {
+            HIGH[2].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
+    match got {
+        Ok(((buffer, heap), _)) => {
+            HIGH[0].fetch_add(1, Ordering::Relaxed);
+            crate::inplace::counted(window, len);
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+            Some(Placed { buffer, heap, gpu, bias: start - at })
+        }
+        Err(e) => {
+            if HIGH[4].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(start = format_args!("{start:#x}"), len, window, error = %e, "title memory above 4 GiB not opened in place: a copy instead");
+            }
+            None
+        }
+    }
+}
+
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
-        return None;
+        return place_high(start, len, window);
     }
     let host = crate::host::host()?;
     match place_in(&host.device, start, len) {
@@ -286,7 +367,7 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
-    if !on() {
+    if !on() && !high() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
@@ -309,6 +390,24 @@ pub(crate) fn log(frames: f64) {
         s[6],
         s[7],
     );
+    if high() {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        if now >= LAST.load(Ordering::Relaxed) + 30_000 {
+            LAST.store(now, Ordering::Relaxed);
+            let h: Vec<u64> = HIGH.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+            tracing::warn!(
+                in_place_mb = crate::inplace::in_place_bytes() >> 20,
+                over_section = h[0],
+                over_private = h[1],
+                refused_not_openable = h[2],
+                refused_not_committed = h[3],
+                refused_by_host = h[4],
+                refused_over_cap = h[5],
+                "title memory above 4 GiB in place (VICTORY_PORT_HIGH=1): placed since the start, no host copies for them"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

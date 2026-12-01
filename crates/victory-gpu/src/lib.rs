@@ -24,6 +24,7 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+mod cardmeter;
 mod heap;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;

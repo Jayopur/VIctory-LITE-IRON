@@ -87,14 +87,19 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    /// A compute list: states are made compute-legal (`crate::host::compute_legal`).
+    compute: bool,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
+        // SAFETY: a plain query of a live list.
+        let compute = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
         Self {
             list,
+            compute,
             any: AtomicBool::new(false),
             held: Mutex::new(Held::default()),
         }
@@ -105,6 +110,13 @@ impl Rec {
     /// # Safety
     /// As `ResourceBarrier`'s: an open list, live resources.
     pub(crate) unsafe fn barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        let legal;
+        let barriers = if self.compute {
+            legal = compute_legal(barriers);
+            &legal[..]
+        } else {
+            barriers
+        };
         if barriers.is_empty() {
             return;
         }
@@ -131,6 +143,25 @@ impl Rec {
         }
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
+    }
+
+    /// `ResourceBarrier` straight to the list (in front of the list's own,
+    /// which `Deref` would reach): states made compute-legal on a compute list.
+    ///
+    /// # Safety
+    /// As `ResourceBarrier`'s.
+    #[allow(non_snake_case)]
+    pub(crate) unsafe fn ResourceBarrier(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        if self.compute {
+            let legal = compute_legal(barriers);
+            if !legal.is_empty() {
+                // SAFETY: the caller's.
+                unsafe { self.list.ResourceBarrier(&legal) };
+            }
+        } else {
+            // SAFETY: the caller's.
+            unsafe { self.list.ResourceBarrier(barriers) };
+        }
     }
 
     /// What is held goes to the list, in one call.
@@ -225,4 +256,30 @@ pub(crate) fn line(frames: f64) {
             "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them"
         );
     }
+}
+
+/// `barriers` as a compute list may record them: state changes with their
+/// states made compute-legal (`crate::host::compute_legal`), those left with
+/// no change dropped; other barriers as they are.
+fn compute_legal(barriers: &[D3D12_RESOURCE_BARRIER]) -> Vec<D3D12_RESOURCE_BARRIER> {
+    barriers
+        .iter()
+        .filter_map(|b| {
+            // SAFETY: a plain copy of the description; nothing is released
+            // through it (its pointers are borrowed, `ManuallyDrop`).
+            let mut b = unsafe { std::ptr::read(b) };
+            if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                // SAFETY: the member `Type` names.
+                let t = unsafe { &mut *b.Anonymous.Transition };
+                let before = crate::host::compute_legal(t.StateBefore.0 as u32);
+                let after = crate::host::compute_legal(t.StateAfter.0 as u32);
+                if before == after {
+                    return None;
+                }
+                t.StateBefore = D3D12_RESOURCE_STATES(before as i32);
+                t.StateAfter = D3D12_RESOURCE_STATES(after as i32);
+            }
+            Some(b)
+        })
+        .collect()
 }

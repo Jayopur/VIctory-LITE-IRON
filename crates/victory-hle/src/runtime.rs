@@ -20,6 +20,40 @@ pub fn main_image() -> Option<usize> {
     }
 }
 
+/// `VICTORY_TRACE_DEVICE=1`: says where in the title's code a call that tells
+/// it which console it runs on came from (`what`), as offsets from the main
+/// image's base (RVAs), each distinct stack once. The title picks its memory
+/// budgets by the device type, not by the memory figure it is given: these are
+/// the places to look at for patches that size its pools for a 4 GB card and
+/// 16 GB of RAM. Offsets only (asset policy): nothing of the title is kept.
+pub fn trace_device_read(what: &str) {
+    use std::collections::HashSet;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_DEVICE").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let Some(base) = main_image() else { return };
+    let mut frames = [std::ptr::null_mut::<core::ffi::c_void>(); 24];
+    // SAFETY: a buffer of that many frames; frames above ours.
+    let n = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+    } as usize;
+    // The title's own frames: within 512 MiB above its base (its image is
+    // some 115 MB).
+    let rvas: Vec<usize> = frames[..n]
+        .iter()
+        .map(|&f| f as usize)
+        .filter(|&f| f >= base && f < base + (512 << 20))
+        .map(|f| f - base)
+        .collect();
+    static SEEN: Mutex<Option<HashSet<(String, Vec<usize>)>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(HashSet::new).insert((what.to_owned(), rvas.clone())) {
+        let list: Vec<String> = rvas.iter().map(|r| format!("{r:#x}")).collect();
+        tracing::warn!(read = what, title_rvas = %list.join(" < "), "device type read by the title (VICTORY_TRACE_DEVICE)");
+    }
+}
+
 /// Original file of each title image we mapped, by base address.
 static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 

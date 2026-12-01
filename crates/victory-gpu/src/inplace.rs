@@ -97,6 +97,16 @@ fn most() -> u64 {
     *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
 }
 
+/// Bytes of title memory in place now, windows and buffers.
+pub(crate) fn in_place_bytes() -> u64 {
+    STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed)
+}
+
+/// Whether `len` more bytes may go in place under [`most`].
+pub(crate) fn room(len: u64) -> bool {
+    in_place_bytes() + len <= most()
+}
+
 /// In place now: windows and their bytes, title buffers and their bytes;
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
@@ -1417,6 +1427,197 @@ pub(crate) mod tests {
             mem::VirtualProtect(base.cast(), K64, mem::PAGE_READONLY, &mut old);
             assert!(!private_whole(base as usize, 2 * K64), "a guarded page");
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// The probe on the PC's own card (`VICTORY_CARD_PROBE_MB`, MB per
+    /// heap; unset: skipped): what opening and the card reading it cost in
+    /// working set and in the card's account of shared memory, from the
+    /// driver itself.
+    #[test]
+    fn card_probe_costs() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        let Some(mb) = std::env::var("VICTORY_CARD_PROBE_MB").ok().and_then(|v| v.parse::<usize>().ok()) else { return };
+        // SAFETY: plain DXGI queries and device creation on the first card.
+        unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).unwrap();
+            let desc = adapter.GetDesc1().unwrap();
+            eprintln!("card: {}", String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'));
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let memory = || {
+                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut info).ok()?;
+                Some([0, 0, info.Budget, info.CurrentUsage])
+            };
+            for line in probe(&device, &memory, mb).lines {
+                eprintln!("card probe: {line}");
+            }
+        }
+    }
+
+    /// Whether one heap can be opened over several views laid side by side
+    /// (the title's scattered pages put in order at an address of ours), on
+    /// the PC's own card (`VICTORY_CARD_PROBE_MB` set).
+    #[test]
+    fn card_opens_a_heap_over_views_side_by_side() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        if std::env::var("VICTORY_CARD_PROBE_MB").is_err() {
+            return;
+        }
+        // SAFETY: device creation, a section and views of our own.
+        unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            const N: usize = 8;
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, (16 * K64) as u32, std::ptr::null());
+            let hole = mem::VirtualAlloc2(process, std::ptr::null(), N * K64, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
+            assert!(!handle.is_null() && !hole.is_null());
+            // Section pages 7, 2, 11, 0, ... at our pages 0, 1, 2, ...
+            let order = [7usize, 2, 11, 0, 5, 9, 3, 14];
+            for (i, &page) in order.iter().enumerate() {
+                if i + 1 < N {
+                    assert!(mem::VirtualFree(hole.add(i * K64).cast(), K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) != 0);
+                }
+                let view = mem::MapViewOfFile3(handle, process, hole.add(i * K64).cast(), (page * K64) as u64, K64, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert!(!view.Value.is_null(), "view {i}");
+                assert!(!mem::VirtualAlloc(hole.add(i * K64).cast(), K64, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+                fill(hole.add(i * K64), K64, page as u8);
+            }
+            let opened = open(&device, From::Part(hole as usize, N * K64));
+            eprintln!("one heap over {N} views side by side (OpenExistingHeapFromAddress1): {}", hr(&opened));
+            let one = open(&device, From::Part(hole as usize, K64));
+            eprintln!("one heap over one of them: {}", hr(&one));
+            if let Ok(heap) = &opened {
+                let mut rig = Rig::new(&device).unwrap();
+                let buffer = place(&device, heap, 0, (N * K64) as u64).unwrap();
+                let got = rig.fetch(&buffer, 0, N * K64).unwrap();
+                let right = (0..N).all(|i| same(hole.add(i * K64), &got[i * K64..(i + 1) * K64]));
+                eprintln!("the card reads every view's bytes in order: {right}");
+            }
+        }
+    }
+
+    /// The redesign's core step on the PC's own card (`VICTORY_CARD_PROBE_MB`
+    /// set; `VICTORY_GATHER_CHUNK_KB`, 2048): title-like memory (a reserved
+    /// section, committed and written through our whole view) opened as
+    /// heaps chunk by chunk, then the card gathers 1,000 scattered 64 KiB
+    /// pages out of them into a copy (the PC's memory, and the card's), and
+    /// scatters them back. Against the CPU copying the same pages today.
+    #[test]
+    fn card_gather_costs() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        if std::env::var("VICTORY_CARD_PROBE_MB").is_err() {
+            return;
+        }
+        let chunk = std::env::var("VICTORY_GATHER_CHUNK_KB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2048) << 10;
+        const MB: usize = 512;
+        const PAGES: usize = 1000;
+        let bytes = MB << 20;
+        // SAFETY: device creation, a section and a view of our own.
+        unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let mut rig = Rig::new(&device).unwrap();
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, bytes as u32, std::ptr::null());
+            let view = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, bytes).Value.cast::<u8>();
+            assert!(!view.is_null());
+            assert!(!mem::VirtualAlloc(view.cast(), bytes, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            for p in 0..bytes / K64 {
+                fill(view.add(p * K64), K64, p as u8);
+            }
+            let set0 = working_set_mb();
+            let started = std::time::Instant::now();
+            let heaps: Vec<(ID3D12Heap, ID3D12Resource)> = (0..bytes / chunk)
+                .map(|c| {
+                    let heap = open(&device, From::Part(view as usize + c * chunk, chunk)).unwrap();
+                    let buffer = place(&device, &heap, 0, chunk as u64).unwrap();
+                    (heap, buffer)
+                })
+                .collect();
+            let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "gather: {} heaps of {} KiB over {MB} MB opened in {open_ms:.1} ms ({:.1} us each); working set {set0} -> {} MB",
+                heaps.len(),
+                chunk >> 10,
+                open_ms * 1000.0 / heaps.len() as f64,
+                working_set_mb()
+            );
+            // Scattered pages, as the title's are.
+            let mut seed = 0x2545_f491_u64;
+            let picks: Vec<usize> = (0..PAGES)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed as usize) % (bytes / K64)
+                })
+                .collect();
+            let per = chunk / K64;
+            let make = |kind: D3D12_HEAP_PROPERTIES| {
+                let mut b: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&kind, D3D12_HEAP_FLAG_NONE, &buffer_desc((PAGES * K64) as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut b).unwrap();
+                b.unwrap()
+            };
+            let pc = make(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() });
+            let card = make(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() });
+            for (name, to) in [("the PC's memory", &pc), ("the card's memory", &card)] {
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    rig.run(|list| {
+                        for (i, &p) in picks.iter().enumerate() {
+                            list.CopyBufferRegion(to, (i * K64) as u64, &heaps[p / per].1, ((p % per) * K64) as u64, K64 as u64);
+                        }
+                    })
+                    .unwrap();
+                    best = best.min(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                eprintln!("gather: the card copies {PAGES} scattered pages ({} MB) into {name} in {best:.1} ms (recorded, run and waited)", PAGES * K64 >> 20);
+            }
+            let got = rig.fetch(&card, 0, 4 * K64).unwrap();
+            let right = (0..4).all(|i| same(view.add(picks[i] * K64), &got[i * K64..(i + 1) * K64]));
+            eprintln!("gather: the copy holds the title's bytes: {right}");
+            // Back: the card writes the pages into title memory.
+            let started = std::time::Instant::now();
+            rig.run(|list| {
+                for (i, &p) in picks.iter().enumerate() {
+                    list.CopyBufferRegion(&heaps[p / per].1, ((p % per) * K64) as u64, &card, (i * K64) as u64, K64 as u64);
+                }
+            })
+            .unwrap();
+            eprintln!("gather: the card writes them back into title memory in {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+            // Today: the CPU copies the same pages into a mapped copy.
+            let mut data = std::ptr::null_mut();
+            pc.Map(0, None, Some(&mut data)).ok();
+            if !data.is_null() {
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let started = std::time::Instant::now();
+                    for (i, &p) in picks.iter().enumerate() {
+                        std::ptr::copy_nonoverlapping(view.add(p * K64), data.cast::<u8>().add(i * K64), K64);
+                    }
+                    best = best.min(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                eprintln!("gather: today, one CPU thread copies them in {best:.1} ms (pages in memory; out of memory they fault in from disk)");
+            }
+            drop(heaps);
+            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
+            windows_sys::Win32::Foundation::CloseHandle(handle);
         }
     }
 

@@ -448,7 +448,7 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value || met_on_card(fence, value),
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -563,12 +563,14 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
+                    note_signal(fence, value);
                     if !crate::host::late_signal(fence, value) {
                         crate::fence::set(fence as This, value);
                     }
                 }
             }
             Job::Signal(fence, value) => {
+                note_signal(fence, value);
                 if !crate::host::late_signal(fence, value) {
                     crate::fence::set(fence as This, value);
                 }
@@ -588,6 +590,42 @@ impl Work for Job {
             }
         }
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
+/// `VICTORY_COMPUTE_QUEUE=3`: signals given while compute lists were in the
+/// air that the direct queue was not made to wait for: the fence, the value,
+/// and the compute queue's `done` value that says those lists have run.
+static ON_CARD: Mutex<Vec<(usize, u64, u64)>> = Mutex::new(Vec::new());
+
+/// A signal goes out: with level 3 and compute lists in the air, noted for
+/// [`met_on_card`].
+fn note_signal(fence: usize, value: u64) {
+    if crate::host::compute_level() < 3 {
+        return;
+    }
+    if let Some(mark) = crate::host::host().and_then(|h| h.compute_outstanding()) {
+        ON_CARD.lock().unwrap_or_else(|e| e.into_inner()).push((fence, value, mark));
+    }
+}
+
+/// A wait for a fence not yet set, met on the card instead: a signal noted
+/// ([`note_signal`]) will set it once compute lists in the air have run; the
+/// direct queue waits for them before what it is sent next
+/// (`crate::host::gpu_wait`). What our CPU steps read of what those lists
+/// write is held back as for any flight in the air.
+fn met_on_card(fence: usize, value: u64) -> bool {
+    if crate::host::compute_level() < 3 {
+        return false;
+    }
+    let mut on_card = ON_CARD.lock().unwrap_or_else(|e| e.into_inner());
+    on_card.retain(|&(f, v, _)| crate::fence::completed(f as This) < v);
+    match on_card.iter().filter(|&&(f, v, _)| f == fence && v >= value).map(|&(_, _, m)| m).min() {
+        Some(mark) => {
+            crate::host::gpu_wait(mark);
+            true
+        }
+        None => false,
     }
 }
 
