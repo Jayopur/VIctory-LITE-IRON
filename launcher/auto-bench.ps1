@@ -29,7 +29,9 @@ foreach ($kv in ($Set -split ';' | Where-Object { $_ })) {
   $k, $v = $kv -split '=', 2
   $env_[$k.Trim()] = $v.Trim()
 }
-$logDir = 'C:\Games\victory-logs'
+# C:\Games\victory-logs where it exists (the test laptop), else logs\ beside the launcher folder.
+$logDir = if (Test-Path -LiteralPath 'C:\Games\victory-logs') { 'C:\Games\victory-logs' } else { Join-Path $repo 'logs' }
+if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
 $log = Join-Path $logDir "auto-$Label.log"
 if (Test-Path $log) { Remove-Item $log }
 $env_['VICTORY_LOG_FILE'] = $log
@@ -37,7 +39,10 @@ $env_['VICTORY_LOG_FILE'] = $log
 if (-not $env_.Contains('VICTORY_KEYS')) { $env_['VICTORY_KEYS'] = ((10..37 | ForEach-Object { "{0}:Enter" -f ($_ * 4) }) -join ',') }
 if (-not $env_.Contains('VICTORY_LOG')) { $env_['VICTORY_LOG'] = 'warn,victory_gpu::host=info' }
 
-$psi = New-Object Diagnostics.ProcessStartInfo $env:ComSpec, ('/c ""{0}" >nul 2>&1"' -f (Join-Path $repo 'Play-4GB-VRAM.cmd'))
+# The launcher's profile script and its argument ("... (Play-4GB-VRAM.cmd 8gb)"); the 4 GB one if none is named.
+$play, $playArg = 'Play-4GB-VRAM.cmd', ''
+if ([string]$settings.profile -match '\((Play-[\w-]+\.cmd)(?: (\w+))?\)') { $play = $Matches[1]; if ($Matches[2]) { $playArg = $Matches[2] } }
+$psi = New-Object Diagnostics.ProcessStartInfo $env:ComSpec, ('/c ""{0}" {1} >nul 2>&1"' -f (Join-Path $repo $play), $playArg)
 $psi.WorkingDirectory = $repo
 $psi.UseShellExecute = $false
 foreach ($k in $env_.Keys) { $psi.EnvironmentVariables[$k] = $env_[$k] }

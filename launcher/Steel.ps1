@@ -27,7 +27,8 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
   if (Get-Variable status -Scope Script -ErrorAction SilentlyContinue) { $script:status.Text = "Error: $($e.Exception.Message)" }
 })
 
-$LogDir = 'C:\Games\victory-logs'
+# Benchmark logs: C:\Games\victory-logs where it exists (the test laptop), else logs\ in this folder.
+$LogDir = if (Test-Path -LiteralPath 'C:\Games\victory-logs') { 'C:\Games\victory-logs' } else { Join-Path $Repo 'logs' }
 $History = Join-Path $LogDir 'bench-history.csv'
 
 # ---------------------------------------------------------------------------
