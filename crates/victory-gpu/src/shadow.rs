@@ -3175,6 +3175,7 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        crate::heat::gpu_read(address, len);
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -4142,6 +4143,7 @@ impl Shadow {
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
                 if again {
+                    crate::heat::cpu_write(page as u64);
                     again_at.push((page, taken));
                 }
                 if let Some((first, known)) = run
@@ -5151,6 +5153,54 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     n
 }
 
+/// For placement by heat: the bytes the card can still take, of title buffers
+/// and of windows outside buffers, by the same rules a new copy meets
+/// ([`card_room_for`], [`window_room_for`]): the share of the budget
+/// copies may fill, and each kind's most.
+pub(crate) fn card_headroom() -> (u64, u64) {
+    let Some(host) = host() else { return (0, 0) };
+    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    let room = match host.video_memory() {
+        Some([budget, used, ..]) => (budget / 100 * hundredths).saturating_sub(used),
+        None => 0,
+    };
+    let buffers = if cards() { card_limits().1.saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed)) } else { 0 };
+    let windows = window_card_most().saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed));
+    (room.min(buffers), room.min(windows))
+}
+
+/// Placement by heat (`crate::heat::promote`): the copies of `[start, start
+/// + len)` ranges named are retired, so that the next use makes them again
+/// (where the card has room, in its memory). Only copies in the PC's memory
+/// that shaders never wrote: their bytes are all in title memory. The bytes
+/// of the copies retired.
+pub(crate) fn heat_retire(ranges: &[(u64, u64)], on_card: bool) -> u64 {
+    // (`on_card`: copies in the card's memory instead, to make room.)
+    let fits = |s: &Arc<Shadow>| {
+        let (start, len, _, card, _, mapped, inplace) = s.usage_kind();
+        (card || mapped) == on_card && !inplace && !s.written() && ranges.iter().any(|&(a, l)| a == start && l == len)
+    };
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map.iter().filter(|(_, s)| fits(s)).map(|(k, _)| *k).collect();
+        gone.extend(keys.into_iter().filter_map(|k| map.remove(&k)));
+    }
+    {
+        let mut map = buffers();
+        for entry in map.values_mut() {
+            if entry.shadow.as_ref().is_some_and(&fits) {
+                gone.extend(entry.shadow.take());
+            }
+        }
+    }
+    let bytes = gone.iter().map(|s| s.usage_kind().1).sum();
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    bytes
+}
+
 /// For the in-place census (`crate::inplace`): the title buffers (start,
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
@@ -5263,6 +5313,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // `VICTORY_SEND_OWN` is on, keeping their CPU copies out of WDDM
         // `NON_LOCAL` Shared GPU memory (ported from RAZDA4A-XEN 76b58130).
         let (buffer, data, card) = if card_cpu_heap_ok()
+            && !crate::heat::keeps_off_card(key.0, len)
             && let Some(on_card) = card_for(size)
         {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
@@ -5286,7 +5337,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         } else {
             let (buffer, data) = host()?.shared_buffer(size)?;
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-            match card_for(size) {
+            match (!crate::heat::keeps_off_card(key.0, len)).then(|| card_for(size)).flatten() {
                 Some(on_card) => {
                     crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                     tracing::info!(
@@ -5650,7 +5701,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card) = match (!crate::heat::keeps_off_card(start, len)).then(|| window_card_for(len)).flatten() {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {

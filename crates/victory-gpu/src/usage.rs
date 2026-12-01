@@ -64,6 +64,7 @@ fn census() -> std::sync::MutexGuard<'static, Census> {
 
 /// Registers a copy just made (with the census on), and hands it back.
 pub(crate) fn registered(shadow: Arc<Shadow>) -> Arc<Shadow> {
+    crate::heat::track(&shadow);
     if on() {
         start();
         census().live.push((shadow.id(), Arc::downgrade(&shadow)));

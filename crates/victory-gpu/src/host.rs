@@ -9518,6 +9518,7 @@ impl Meter {
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
+        crate::heat::line();
         rec::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);

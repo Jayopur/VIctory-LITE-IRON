@@ -25,6 +25,7 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod cardmeter;
+mod heat;
 mod heap;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;

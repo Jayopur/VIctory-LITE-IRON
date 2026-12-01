@@ -1,0 +1,518 @@
+//! The heat map (`VICTORY_HEAT=1`; off by default): how often each 64 KiB
+//! page of title memory that draws use is read by the GPU and rewritten by
+//! the CPU, counted on the title's own frame clock (`crate::frame`).
+//!
+//! The signals:
+//! - **GPU reads:** every buffer range a draw or dispatch binds passes
+//!   through [`crate::shadow::Shadow::refresh`]: one read for each page it
+//!   covers, the first time in a frame (a range without a size reads to its
+//!   copy's end: only its first [`READ_PAGES`] pages count).
+//! - **CPU writes:** the refresh copies a page again when the title wrote it
+//!   since the copy last took it ([`crate::shadow`]'s `copy_stale`): one
+//!   write for that page, the first time in a frame.
+//!
+//! Each count is a moving average of "touched in this frame" (0 to 1),
+//! decayed per frame ([`DECAY`]: half-life ~23 frames), worked out lazily
+//! when a page is touched or looked at. From them each page has a class:
+//! - **write-mostly:** the CPU rewrites it most frames (the live data);
+//! - **read-mostly:** the GPU reads it often, the CPU hardly ever writes it;
+//! - **mixed:** read and written now and then;
+//! - **cold:** hardly touched.
+//!
+//! What uses it: placement ([`class_of`]: read-mostly hot data is worth a
+//! copy in the card's memory, write-mostly is not) and the summary line
+//! every 10 s ([`line`]).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+const PAGE: u64 = 64 << 10;
+/// Per frame, what a page's averages keep of the frame before.
+const DECAY: f32 = 0.97;
+/// Pages of one read counted, from its start.
+const READ_PAGES: u64 = 32;
+/// Shards of the table (by page), so recording threads seldom meet.
+const SHARDS: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    /// Moving averages of "read by the GPU this frame" and "written by the CPU".
+    reads: f32,
+    writes: f32,
+    /// The frame the averages are as of.
+    at: u32,
+    /// The last frame each was counted in (once a frame).
+    read_frame: u32,
+    write_frame: u32,
+    /// Loaded from an earlier session ([`load`]): the hash its bytes had
+    /// then, until [`verify`] has compared it with what they are now (0: not
+    /// loaded, or checked).
+    loaded_hash: u64,
+}
+
+impl Entry {
+    /// The averages brought to `frame`.
+    fn decayed(&self, frame: u32) -> (f32, f32) {
+        let k = DECAY.powi(frame.saturating_sub(self.at).min(4096) as i32);
+        (self.reads * k, self.writes * k)
+    }
+    fn touch(&mut self, frame: u32, read: bool) {
+        let (r, w) = self.decayed(frame);
+        (self.reads, self.writes, self.at) = (r, w, frame);
+        if read {
+            if self.read_frame != frame {
+                self.read_frame = frame;
+                self.reads += 1.0 - DECAY;
+            }
+        } else if self.write_frame != frame {
+            self.write_frame = frame;
+            self.writes += 1.0 - DECAY;
+        }
+    }
+}
+
+/// What a page or range is, by its averages.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
+    WriteMostly,
+    ReadMostly,
+    Mixed,
+    Cold,
+}
+
+pub(crate) fn classify(reads: f32, writes: f32) -> Class {
+    if writes >= 0.5 {
+        Class::WriteMostly
+    } else if reads >= 0.3 && writes < 0.05 {
+        Class::ReadMostly
+    } else if reads >= 0.05 || writes >= 0.05 {
+        Class::Mixed
+    } else {
+        Class::Cold
+    }
+}
+
+static TABLE: std::sync::LazyLock<Vec<Mutex<HashMap<u64, Entry>>>> =
+    std::sync::LazyLock::new(|| (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect());
+
+fn shard(page: u64) -> &'static Mutex<HashMap<u64, Entry>> {
+    &TABLE[(page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % SHARDS]
+}
+
+/// Whether the heat map is kept (`VICTORY_HEAT=1`).
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAT").is_some_and(|v| v == "1"))
+}
+
+fn frame() -> u32 {
+    crate::frame::current() as u32
+}
+
+/// Since the start: reads and writes counted (for the line).
+static COUNTED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// A draw or dispatch reads `[address, address + len)` (title memory).
+pub(crate) fn gpu_read(address: u64, len: u64) {
+    if !on() || len == 0 {
+        return;
+    }
+    load();
+    let f = frame();
+    let first = address / PAGE;
+    let last = ((address + len - 1) / PAGE).min(first + READ_PAGES - 1);
+    for page in first..=last {
+        shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, true);
+    }
+    COUNTED[0].fetch_add(1, Relaxed);
+}
+
+/// The CPU rewrote the 64 KiB page `page` (an index: address / 64 KiB) since
+/// its copy last took it.
+pub(crate) fn cpu_write(page: u64) {
+    if !on() {
+        return;
+    }
+    let f = frame();
+    shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, false);
+    COUNTED[1].fetch_add(1, Relaxed);
+}
+
+/// The averages of `[address, address + len)`: the most-read page's reads
+/// and the most-written page's writes (a range is as hot as its hottest
+/// part), and its class. `None` with the map off or nothing known.
+pub(crate) fn class_of(address: u64, len: u64) -> Option<(f32, f32, Class)> {
+    if !on() || len == 0 {
+        return None;
+    }
+    let f = frame();
+    let (mut r, mut w, mut any) = (0f32, 0f32, false);
+    for page in address / PAGE..=(address + len - 1) / PAGE {
+        if let Some(e) = shard(page).lock().unwrap_or_else(|e| e.into_inner()).get(&page) {
+            let (pr, pw) = e.decayed(f);
+            (r, w, any) = (r.max(pr), w.max(pw), true);
+        }
+    }
+    any.then(|| (r, w, classify(r, w)))
+}
+
+/// `VICTORY_HEAT_PLACE=1` (with the map on): the card's memory goes by heat.
+/// New copies of write-mostly or cold memory stay in the PC's memory
+/// ([`keeps_off_card`]); every 10 s read-mostly copies in the PC's memory are
+/// moved to the card where it has room, hottest first ([`promote`]), and
+/// cold copies on the card make room when it has none.
+pub(crate) fn placing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_HEAT_PLACE").is_some_and(|v| v == "1"))
+}
+
+/// A new copy of `[address, address + len)` is kept off the card: the map
+/// says it is rewritten most frames or hardly read.
+pub(crate) fn keeps_off_card(address: u64, len: u64) -> bool {
+    placing() && matches!(class_of(address, len), Some((_, _, Class::WriteMostly | Class::Cold)))
+}
+
+/// The most a pass moves (MB), and the share of the card's budget it may fill.
+const MOVE_MB: u64 = 96;
+const ROOM_PERCENT: u64 = 90;
+
+/// Since the start: copies and bytes moved to the card, made room for.
+static MOVED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// One pass of placement by heat ([`placing`]).
+fn promote() {
+    let Some(host) = crate::host::host() else { return };
+    let Some([budget, used, ..]) = host.video_memory() else { return };
+    let line = budget / 100 * ROOM_PERCENT;
+    let live: Vec<std::sync::Arc<crate::shadow::Shadow>> = {
+        let copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        copies.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    // (start, bytes, reads, class, on the card) of every copy the map knows,
+    // and which of them are windows outside buffers.
+    let mut known: Vec<(u64, u64, f32, Class, bool)> = Vec::new();
+    let mut windows: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for s in &live {
+        let (start, len, window, card, _wc, mapped, inplace) = s.usage_kind();
+        if window {
+            windows.insert(start);
+        }
+        if inplace || len < (64 << 10) || s.written() {
+            continue;
+        }
+        if let Some((r, _, class)) = class_of(start, len) {
+            known.push((start, len, r, class, card || mapped));
+        }
+    }
+    // Hottest read-mostly copies in the PC's memory first.
+    let mut up: Vec<&(u64, u64, f32, Class, bool)> = known.iter().filter(|k| k.3 == Class::ReadMostly && !k.4).collect();
+    up.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let wanted: u64 = up.iter().map(|k| k.1).sum::<u64>().min(MOVE_MB << 20);
+    // No room: cold copies on the card go first (coldest first).
+    if used + wanted > line {
+        // Write-mostly copies on the card too: their bytes go up every frame anyway.
+        let mut down: Vec<&(u64, u64, f32, Class, bool)> = known.iter().filter(|k| matches!(k.3, Class::Cold | Class::WriteMostly) && k.4).collect();
+        down.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let mut freed = 0u64;
+        let ranges: Vec<(u64, u64)> = down
+            .iter()
+            .take_while(|k| {
+                let go = freed < wanted;
+                freed += k.1;
+                go
+            })
+            .map(|k| (k.0, k.1))
+            .collect();
+        if !ranges.is_empty() {
+            let bytes = crate::shadow::heat_retire(&ranges, true);
+            MOVED[2].fetch_add(ranges.len() as u64, Relaxed);
+            MOVED[3].fetch_add(bytes, Relaxed);
+        }
+    }
+    // Only what a new copy would be given a place on the card for (each
+    // kind's own most, the share of the budget copies may fill): a copy
+    // retired without it is only made again in the PC's memory.
+    let _ = line;
+    let (mut buffers_left, mut windows_left) = crate::shadow::card_headroom();
+    let mut moved = 0u64;
+    let ranges: Vec<(u64, u64)> = up
+        .iter()
+        .filter(|k| {
+            let left = if windows.contains(&k.0) { &mut windows_left } else { &mut buffers_left };
+            let fits = moved + k.1 <= (MOVE_MB << 20) && k.1 <= *left;
+            if fits {
+                *left -= k.1;
+                moved += k.1;
+            }
+            fits
+        })
+        .map(|k| (k.0, k.1))
+        .collect();
+    if !ranges.is_empty() {
+        let bytes = crate::shadow::heat_retire(&ranges, false);
+        MOVED[0].fetch_add(ranges.len() as u64, Relaxed);
+        MOVED[1].fetch_add(bytes, Relaxed);
+    }
+}
+
+/// Copies made while the map is on, for [`line`]'s split by where they live.
+static COPIES: Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = Mutex::new(Vec::new());
+
+/// A copy was made (`crate::usage::registered`).
+pub(crate) fn track(shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+    if on() {
+        COPIES.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(shadow));
+    }
+}
+
+/// By class, the bytes of live copies (each classed by its hottest pages)
+/// that lie in the card's memory and in the PC's; in place ones apart.
+fn by_place() -> [[u64; 2]; 4] {
+    let mut out = [[0u64; 2]; 4];
+    let live: Vec<std::sync::Arc<crate::shadow::Shadow>> = {
+        let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        copies.retain(|w| w.strong_count() > 0);
+        copies.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    for s in live {
+        let (start, len, _window, card, _wc, mapped, inplace) = s.usage_kind();
+        if inplace || len == 0 {
+            continue;
+        }
+        if let Some((_, _, class)) = class_of(start, len) {
+            out[class as usize][usize::from(!(card || mapped))] += len;
+        }
+    }
+    out
+}
+
+/// The summary, every 10 s: pages and MB by class, and pages let go (cold
+/// for long: dropped from the table so it does not grow without end).
+pub(crate) fn line() {
+    if !on() {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 10_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let f = frame();
+    let mut by = [0u64; 4];
+    let mut dropped = 0u64;
+    for s in TABLE.iter() {
+        let mut map = s.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, e| {
+            let (r, w) = e.decayed(f);
+            let class = classify(r, w);
+            by[class as usize] += 1;
+            // Cold for a long while: forgotten (it comes back if touched).
+            let keep = !(class == Class::Cold && f.saturating_sub(e.read_frame.max(e.write_frame)) > 600);
+            dropped += u64::from(!keep);
+            keep
+        });
+    }
+    let mb = |n: u64| n * PAGE >> 20;
+    let (verified, forgotten) = across_sessions();
+    if placing() {
+        promote();
+    }
+    let place = by_place();
+    let m = |b: u64| b >> 20;
+    tracing::warn!(
+        write_mostly_mb = mb(by[Class::WriteMostly as usize]),
+        read_mostly_mb = mb(by[Class::ReadMostly as usize]),
+        mixed_mb = mb(by[Class::Mixed as usize]),
+        cold_mb = mb(by[Class::Cold as usize]),
+        pages_dropped = dropped,
+        matched_by_content = verified,
+        hashed_pages = forgotten,
+        read_mostly_in_vram_mb = m(place[Class::ReadMostly as usize][0]),
+        read_mostly_in_ram_mb = m(place[Class::ReadMostly as usize][1]),
+        write_mostly_in_vram_mb = m(place[Class::WriteMostly as usize][0]),
+        write_mostly_in_ram_mb = m(place[Class::WriteMostly as usize][1]),
+        mixed_in_vram_mb = m(place[Class::Mixed as usize][0]),
+        cold_in_vram_mb = m(place[Class::Cold as usize][0]),
+        moved_to_card = MOVED[0].load(Relaxed),
+        moved_to_card_mb = MOVED[1].load(Relaxed) >> 20,
+        cold_moved_off_mb = MOVED[3].load(Relaxed) >> 20,
+        reads_counted = COUNTED[0].load(Relaxed),
+        writes_counted = COUNTED[1].load(Relaxed),
+        "heat map (VICTORY_HEAT=1): title memory draws use, by class, at this frame"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classes_follow_the_averages() {
+        assert_eq!(classify(0.9, 0.9), Class::WriteMostly);
+        assert_eq!(classify(0.9, 0.0), Class::ReadMostly);
+        assert_eq!(classify(0.1, 0.1), Class::Mixed);
+        assert_eq!(classify(0.0, 0.0), Class::Cold);
+    }
+
+    #[test]
+    fn a_page_touched_every_frame_heats_up_and_cools_once_left() {
+        let mut e = Entry::default();
+        for f in 1..200 {
+            e.touch(f, true);
+            e.touch(f, true); // twice a frame counts once
+        }
+        let (r, w) = e.decayed(199);
+        assert!(r > 0.95 && w == 0.0, "{r} {w}");
+        assert_eq!(classify(r, w), Class::ReadMostly);
+        let (r, _) = e.decayed(199 + 200);
+        assert!(r < 0.01, "{r}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Across sessions: scores saved every minute, loaded at launch at half
+// weight, kept only where the page's bytes still hash as they did.
+// ---------------------------------------------------------------------------
+
+/// The file the scores are kept in, for this game build: the executable's
+/// size and time (`VICTORY_GAME_EXE`), so another build starts afresh.
+fn store_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::var_os("VICTORY_GAME_EXE")?;
+    let meta = std::fs::metadata(&exe).ok()?;
+    let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("VIctory");
+    Some(dir.join(format!("heat-{:x}-{:x}.bin", meta.len(), stamp)))
+}
+
+/// A page's bytes, hashed (FNV-1a over 64-bit words); `None` if it cannot be
+/// read now (not mapped).
+fn page_hash(page: u64) -> Option<u64> {
+    let mut bytes = vec![0u8; PAGE as usize];
+    if !crate::host::read_into((page * PAGE) as *const u8, &mut bytes) {
+        return None;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for chunk in bytes.chunks_exact(8) {
+        h ^= u64::from_le_bytes(chunk.try_into().ok()?);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
+}
+
+/// An earlier session's scores, by the hash of the page's bytes: the same data
+/// lands at other addresses from one session to the next (the order things
+/// stream in differs), so the address says nothing and the bytes say it all.
+static SAVED: std::sync::LazyLock<Mutex<HashMap<u64, (f32, f32)>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Loads the saved scores (once, when the map is first used).
+fn load() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(path) = store_path() else { return };
+        let Ok(data) = std::fs::read(&path) else { return };
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        for rec in data.chunks_exact(24) {
+            let reads = f32::from_le_bytes(rec[8..12].try_into().unwrap_or_default());
+            let writes = f32::from_le_bytes(rec[12..16].try_into().unwrap_or_default());
+            let hash = u64::from_le_bytes(rec[16..24].try_into().unwrap_or_default());
+            saved.insert(hash, (reads, writes));
+        }
+        tracing::warn!(pages = saved.len(), file = %path.display(), "heat map: scores of an earlier session loaded, matched by content");
+    });
+}
+
+/// Matches pages of this session against the saved scores (at most `most` a
+/// call): a page in use for a few frames and not looked at yet has its bytes
+/// hashed once; with a saved score for those bytes, its averages start from
+/// half of it (blended: the higher of that and what this session saw).
+/// `loaded_hash` marks a page looked at (1).
+fn verify(most: usize) -> (u64, u64) {
+    if SAVED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return (0, 0);
+    }
+    let f = frame();
+    let mut todo: Vec<u64> = Vec::new();
+    for s in TABLE.iter() {
+        let map = s.lock().unwrap_or_else(|e| e.into_inner());
+        // In use for at least 8 frames, so its bytes have settled.
+        todo.extend(
+            map.iter()
+                .filter(|(_, e)| e.loaded_hash == 0 && e.read_frame.max(e.write_frame) > 0 && f.saturating_sub(e.at) < 64)
+                .map(|(&p, _)| p)
+                .take(most - todo.len().min(most)),
+        );
+        if todo.len() >= most {
+            break;
+        }
+    }
+    let (mut matched, mut looked) = (0, 0);
+    for page in todo {
+        let Some(hash) = page_hash(page) else { continue };
+        looked += 1;
+        let hit = SAVED.lock().unwrap_or_else(|e| e.into_inner()).get(&hash.max(1)).copied();
+        let mut map = shard(page).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = map.get_mut(&page) {
+            e.loaded_hash = 1;
+            if let Some((r, w)) = hit {
+                let (now_r, now_w) = e.decayed(f);
+                (e.reads, e.writes, e.at) = (now_r.max(r * 0.5), now_w.max(w * 0.5), f);
+                matched += 1;
+            }
+        }
+    }
+    (matched, looked)
+}
+
+/// Saves the scores of every page not cold, with its bytes' hash.
+fn save() {
+    let Some(path) = store_path() else { return };
+    let f = frame();
+    let mut pages: Vec<(u64, f32, f32)> = Vec::new();
+    for s in TABLE.iter() {
+        let map = s.lock().unwrap_or_else(|e| e.into_inner());
+        for (&p, e) in map.iter() {
+            let (r, w) = e.decayed(f);
+            if classify(r, w) != Class::Cold {
+                pages.push((p, r, w));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(pages.len() * 24);
+    for (p, r, w) in pages {
+        let Some(h) = page_hash(p) else { continue };
+        out.extend_from_slice(&p.to_le_bytes());
+        out.extend_from_slice(&r.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.max(1).to_le_bytes());
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &out).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Across sessions, every 10 s from [`line`]: loaded pages checked, and
+/// every minute the scores saved. (`VICTORY_HEAT_KEEP=0`: neither.)
+fn across_sessions() -> (u64, u64) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*KEEP.get_or_init(|| std::env::var_os("VICTORY_HEAT_KEEP").is_none_or(|v| v != "0")) {
+        return (0, 0);
+    }
+    // (A few ms every 10 s: 128 pages, 8 MiB hashed.)
+    let checked = verify(128);
+    static SAVED: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if now >= SAVED.load(Relaxed) + 60_000 && !SAVING.swap(true, Relaxed) {
+        SAVED.store(now, Relaxed);
+        // Hashing the pages takes a while: on a thread of its own, never
+        // the one that runs the frame.
+        let _ = std::thread::Builder::new().name("victory-heat-save".into()).spawn(|| {
+            save();
+            SAVING.store(false, Relaxed);
+        });
+    }
+    checked
+}
