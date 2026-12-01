@@ -1632,6 +1632,133 @@ pub(crate) mod tests {
         }
     }
 
+    /// Direct card reads of aliased and scattered title memory, on the PC's
+    /// own card (`VICTORY_CARD_PROBE_MB` set): a reserved buffer whose 64 KiB
+    /// tiles are mapped to pages of heaps opened over two sections of ours
+    /// (`OpenExistingHeapFromAddress1`): one page shown by two tiles (an
+    /// alias), pages of both sections, and an unmapped tile.
+    #[test]
+    fn card_maps_tiles_over_opened_heaps() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        if std::env::var("VICTORY_CARD_PROBE_MB").is_err() {
+            return;
+        }
+        // SAFETY: device creation, sections and views of our own.
+        unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).unwrap();
+            if std::env::var("VICTORY_PROBE_DEBUG").is_ok() {
+                let mut debug: Option<ID3D12Debug> = None;
+                if D3D12GetDebugInterface(&mut debug).is_ok()
+                    && let Some(debug) = debug
+                {
+                    debug.EnableDebugLayer();
+                    eprintln!("debug layer on");
+                }
+            }
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let messages = || {
+                if let Ok(queue) = device.cast::<ID3D12InfoQueue>() {
+                    for i in 0..queue.GetNumStoredMessages() {
+                        let mut len = 0usize;
+                        let _ = queue.GetMessage(i, None, &mut len);
+                        let mut buf = vec![0u8; len];
+                        let msg = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if queue.GetMessage(i, Some(msg), &mut len).is_ok() {
+                            eprintln!("D3D12: {}", std::ffi::CStr::from_ptr((*msg).pDescription.cast()).to_string_lossy());
+                        }
+                    }
+                    queue.ClearStoredMessages();
+                }
+            };
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32).unwrap();
+            eprintln!("tiled resources tier: {}", options.TiledResourcesTier.0);
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            // Two sections of 8 pages, page k of section s filled with 16 * s + k.
+            let mut views = Vec::new();
+            let mut heaps = Vec::new();
+            for s in 0..2u8 {
+                let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, (8 * K64) as u32, std::ptr::null());
+                let view = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, 8 * K64).Value.cast::<u8>();
+                assert!(!view.is_null());
+                assert!(!mem::VirtualAlloc(view.cast(), 8 * K64, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+                for k in 0..8 {
+                    fill(view.add(k * K64), K64, 16 * s + k as u8);
+                }
+                let heap = open(&device, From::Part(view as usize, 8 * K64));
+                eprintln!("heap over section {s}: {}", hr(&heap));
+                views.push(view);
+                heaps.push(heap.unwrap());
+            }
+            // The buffer: tiles 0..6 -> (section, page); tile 6 unmapped.
+            let tiles: [Option<(usize, u32)>; 7] = [Some((0, 3)), Some((1, 5)), Some((0, 3)), Some((0, 4)), Some((1, 0)), Some((1, 7)), None];
+            let mut reserved: Option<ID3D12Resource> = None;
+            let made = device.CreateReservedResource(
+                &buffer_desc((tiles.len() * K64) as u64, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut reserved,
+            );
+            eprintln!("reserved buffer (cross-adapter): {}", hr(&made));
+            let reserved = match reserved {
+                Some(r) => r,
+                None => {
+                    let mut plain: Option<ID3D12Resource> = None;
+                    let made = device.CreateReservedResource(
+                        &buffer_desc((tiles.len() * K64) as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut plain,
+                    );
+                    eprintln!("reserved buffer (plain): {}", hr(&made));
+                    plain.unwrap()
+                }
+            };
+            let rig = Rig::new(&device).unwrap();
+            for (t, tile) in tiles.iter().enumerate() {
+                let start = D3D12_TILED_RESOURCE_COORDINATE { X: t as u32, ..Default::default() };
+                let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), ..Default::default() };
+                let (heap, flags, offset) = match tile {
+                    Some((s, page)) => (Some(&heaps[*s]), D3D12_TILE_RANGE_FLAG_NONE, *page),
+                    None => (None, D3D12_TILE_RANGE_FLAG_NULL, 0),
+                };
+                let count = 1u32;
+                rig.queue.UpdateTileMappings(
+                    &reserved,
+                    1,
+                    Some(&start),
+                    Some(&size),
+                    heap,
+                    1,
+                    Some(&flags),
+                    Some(&offset),
+                    Some(&count),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            messages();
+            let mut rig = rig;
+            let got = rig.fetch(&reserved, 0, tiles.len() * K64);
+            messages();
+            eprintln!("the card read the tiled buffer: {}", hr(&got));
+            if let Ok(got) = got {
+                for (t, tile) in tiles.iter().enumerate() {
+                    let bytes = &got[t * K64..(t + 1) * K64];
+                    let right = match tile {
+                        Some((s, page)) => same(views[*s].add(*page as usize * K64), bytes),
+                        None => bytes.iter().all(|&b| b == 0),
+                    };
+                    eprintln!("tile {t} {tile:?}: {}", if right { "right" } else { "WRONG" });
+                }
+            }
+            eprintln!("device removed: {}", hr(&device.GetDeviceRemovedReason()));
+        }
+    }
+
     /// The redesign's core step on the PC's own card (`VICTORY_CARD_PROBE_MB`
     /// set; `VICTORY_GATHER_CHUNK_KB`, 2048): title-like memory (a reserved
     /// section, committed and written through our whole view) opened as

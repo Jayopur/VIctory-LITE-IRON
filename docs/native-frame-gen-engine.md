@@ -71,3 +71,18 @@ So the next step for direct reads is aliasing itself: the title shows one page a
 and a gathered window can only hold it at one of them. Options: open such ranges as tiled (reserved)
 resources with per-page mappings (`UpdateTileMappings` over a heap of the section), or keep them on the
 copy path and place only alias-free ranges. Until then layer 6 stays off.
+
+### Tried: tile-mapped buffers (blocked by D3D12)
+
+A reserved buffer whose 64 KiB tiles point at the pages of heaps opened over the title's sections would
+take aliases, other sections and unmapped pages alike. Probe `inplace::tests::card_maps_tiles_over_opened_heaps`
+(`VICTORY_CARD_PROBE_MB=64`, `VICTORY_PROBE_DEBUG=1` for the debug layer), RTX 3050 Ti, tiled resources
+tier 3: both heaps open and the reserved buffer is made, but the first `UpdateTileMappings` removes the
+device; the debug layer says *"UpdateTileMappings does not work with cross-adapter shared heaps"*, and
+every heap from `OpenExistingHeapFromAddress(1)` is one. So on Windows, ranges with aliases cannot be read
+in place by the card. What is left:
+- **the card copies them instead of the CPU**: plain placed buffers over each alias-free run, and
+  `CopyBufferRegion` per page into the range's copy, on a **copy queue** (the DMA engine, beside the
+  graphics work): the CPU's ~30 MB a frame of copying and ~11 ms of "card copies" go away;
+- **Linux** (VIctory-xmem with its RADV patch) maps title memory into the GPU's address space page by
+  page, which is what aliasing needs.
