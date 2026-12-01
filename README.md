@@ -37,6 +37,10 @@ RAM paging), not shader work, limits the frame rate. On that laptop it went from
   was cpu-streamed and nothing was gpu-only); `VICTORY_FAULT_CENSUS=1` (whether the pages a refresh copies are in
   memory, source and destination); `VICTORY_CARD_WINDOWS_PERCENT` (the budget share under which windows get a card
   side; 80 as before). `VICTORY_PREFETCH=1` exists but asked for whole ranges and halved the frame rate: leave it off.
+  `VICTORY_WINDOW_REUSE=1` (a new window name reuses a window that already holds the range; after ImTaneax) and
+  `VICTORY_PIN_MB=<n>` (the hottest windows' pages locked in RAM, up to n MB; a few hundred at most): both off by
+  default until measured. A fault census of the test laptop found ~44 % of the title pages being copied and ~40 % of
+  the copies' pages out of memory.
 
 Known: the game asserts with `VICTORY_DISPLAY_MODE=1280x720`; `VICTORY_INPLACE` and `VICTORY_PORT_CONSTANTS=0` were
 slower on this laptop.

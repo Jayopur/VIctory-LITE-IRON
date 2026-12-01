@@ -2997,16 +2997,26 @@ pub(crate) fn let_go_idle() {
         {
             idle_ms = idle_ms.min(2_000);
         }
+        // A window reused under several names ([`window_reuse`]) is held once
+        // per name by the table: held by nothing else is held that often.
+        let mut names: std::collections::HashMap<*const Shadow, usize> = std::collections::HashMap::new();
+        for s in map.values() {
+            *names.entry(Arc::as_ptr(s)).or_default() += 1;
+        }
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
+                Arc::strong_count(s) == names.get(&Arc::as_ptr(s)).copied().unwrap_or(1)
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        // (A window under several names went once per name: counted once.)
+        gone.sort_by_key(|s| Arc::as_ptr(s) as usize);
+        gone.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5587,6 +5597,25 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
+    // A window there already that holds all of the ask (`VICTORY_WINDOW_REUSE=1`):
+    // that one, kept under this name too, instead of a new window copying the
+    // same title pages again (the census of a 16 GB laptop: 7,658 windows,
+    // 1.66 GB; after ImTaneax/VIctory-RTX3050-4gb, GPL-3.0-or-later, which
+    // halved the duplicated bytes, 320 to 160 MB). Under the write lock, so
+    // the name and the window go in together.
+    if window_reuse()
+        && let Some(shadow) = map
+            .range(..=(address, u64::MAX))
+            .rev()
+            .take(64)
+            .find(|((s, l), w)| *s <= address && s + l >= end && !w.mapped && w.place.is_none())
+            .map(|(_, w)| w.clone())
+    {
+        WINDOW_REUSED.fetch_add(1, Ordering::Relaxed);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
@@ -5645,6 +5674,128 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     map.insert((start, len), shadow.clone());
     Some(shadow)
 }
+
+/// `VICTORY_PIN_MB=<n>`: keeps the hottest windows' pages in RAM, up to `n` MB.
+///
+/// A census of a 16 GB laptop found 44 % of the title pages a refresh copies,
+/// and 40 % of the copies' CPU sides, out of memory: each refresh waited for
+/// the disk. Once a second the windows used in the last two seconds are ranked
+/// by the bytes refreshed into them since the pass before, and the hottest
+/// ones' title range and CPU side are locked (`VirtualLock`) until they drop
+/// out of the top; the process's minimum working set is raised once to hold
+/// them. Off unless given; locks that fail (memory not committed whole) are
+/// counted and left. Too high a number makes the rest of the system page
+/// instead: a few hundred MB is the intent.
+pub(crate) fn pin_hot() {
+    use windows_sys::Win32::System::Memory::{
+        GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx,
+        VirtualLock, VirtualUnlock,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_PIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(4096);
+        if mb > 0 {
+            // SAFETY: plain queries and settings of our own process.
+            unsafe {
+                let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
+                GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut max, &mut flags);
+                let room = (2 * (mb as usize) << 20) + (64 << 20);
+                let ok = SetProcessWorkingSetSizeEx(
+                    GetCurrentProcess(),
+                    min + room,
+                    max.max(min + room),
+                    QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+                ) != 0;
+                tracing::warn!(pin_mb = mb, working_set_raised = ok, "hot windows kept in RAM (VICTORY_PIN_MB)");
+            }
+        }
+        mb << 20
+    });
+    if cap == 0 {
+        return;
+    }
+    // id -> refreshed bytes at the last pass; ranges locked now.
+    static STATE: Mutex<(BTreeMap<u64, u64>, Vec<(usize, usize)>)> = Mutex::new((BTreeMap::new(), Vec::new()));
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, locked) = &mut *state;
+    // The windows used lately, each once, with the bytes refreshed since.
+    let mut hot: Vec<(u64, Arc<Shadow>)> = Vec::new();
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        for s in map.values() {
+            if !seen.insert(Arc::as_ptr(s)) || s.mapped || s.place.is_some() {
+                continue;
+            }
+            if crate::host::long_ago(s.used.load(Ordering::Relaxed), 2000, 8) {
+                continue;
+            }
+            let now = s.usage[2].load(Ordering::Relaxed);
+            let delta = now.saturating_sub(last.get(&s.id).copied().unwrap_or(now));
+            hot.push((delta, s.clone()));
+        }
+    }
+    last.clear();
+    for (_, s) in &hot {
+        last.insert(s.id, s.usage[2].load(Ordering::Relaxed));
+    }
+    hot.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut want: Vec<(usize, usize)> = Vec::new();
+    let mut bytes = 0u64;
+    for (delta, s) in &hot {
+        if *delta == 0 {
+            break;
+        }
+        let cost = if s.data.is_null() { s.len } else { 2 * s.len };
+        if bytes + cost > cap {
+            continue;
+        }
+        bytes += cost;
+        want.push((s.start as usize, s.len as usize));
+        if !s.data.is_null() {
+            want.push((s.data as usize, s.len as usize));
+        }
+    }
+    want.sort_unstable();
+    // Unlock what left the top, lock what came in.
+    let (mut unlocked, mut fresh, mut failed) = (0u64, 0u64, 0u64);
+    for r in locked.iter().filter(|r| want.binary_search(r).is_err()) {
+        // SAFETY: a range of our address space we locked; failing is harmless.
+        unsafe { VirtualUnlock(r.0 as *const _, r.1) };
+        unlocked += 1;
+    }
+    let mut now_locked: Vec<(usize, usize)> = locked.iter().filter(|r| want.binary_search(r).is_ok()).copied().collect();
+    for r in want.iter().filter(|r| locked.binary_search(r).is_err()) {
+        // SAFETY: a committed range of our own address space, or the call fails.
+        if unsafe { VirtualLock(r.0 as *const _, r.1) } != 0 {
+            now_locked.push(*r);
+            fresh += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    now_locked.sort_unstable();
+    *locked = now_locked;
+    PINNED[0].store(bytes, Ordering::Relaxed);
+    PINNED[1].fetch_add(fresh, Ordering::Relaxed);
+    PINNED[2].fetch_add(unlocked, Ordering::Relaxed);
+    PINNED[3].fetch_add(failed, Ordering::Relaxed);
+}
+
+/// Of [`pin_hot`]: bytes in the hot set now; ranges locked, unlocked, and
+/// refused, since the start.
+pub(crate) static PINNED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether a new window name may reuse a window that holds its whole range
+/// (`VICTORY_WINDOW_REUSE=1`; off by default).
+fn window_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_REUSE").is_some_and(|v| v == "1"))
+}
+
+/// Windows handed out again under another name ([`window_reuse`]), since the start.
+pub(crate) static WINDOW_REUSED: AtomicU64 = AtomicU64::new(0);
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
 /// bytes), each with the asking that last took it; and the askings so far.

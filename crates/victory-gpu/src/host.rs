@@ -555,6 +555,7 @@ fn sweep_now() {
     if incremental { std::thread::yield_now(); }
     crate::shadow::trim_snapshot_pool();
     crate::shadow::let_go_idle();
+    crate::shadow::pin_hot();
     if incremental { std::thread::yield_now(); }
     crate::texture::let_go_idle();
     if incremental { std::thread::yield_now(); }
@@ -7901,6 +7902,24 @@ fn prep_parts_line(frames: f64) {
          card's memory and declared writes, {:.1} waiting for the heaps' records",
         ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]
     );
+    {
+        let pinned = crate::shadow::PINNED.each_ref().map(|a| a.load(Ordering::Relaxed));
+        if pinned[0] + pinned[1] + pinned[3] > 0 {
+            tracing::info!(
+                "hot windows kept in RAM (VICTORY_PIN_MB): {:.0} MB now; since the start {} ranges locked, {} unlocked, {} refused; windows reused under another name (VICTORY_WINDOW_REUSE): {}",
+                pinned[0] as f64 / 1048576.0,
+                pinned[1],
+                pinned[2],
+                pinned[3],
+                crate::shadow::WINDOW_REUSED.load(Ordering::Relaxed)
+            );
+        } else if crate::shadow::WINDOW_REUSED.load(Ordering::Relaxed) > 0 {
+            tracing::info!(
+                "windows reused under another name (VICTORY_WINDOW_REUSE), since the start: {}",
+                crate::shadow::WINDOW_REUSED.load(Ordering::Relaxed)
+            );
+        }
+    }
     let [src, src_out, dst, dst_out] = [0, 1, 2, 3].map(|i| FAULTS[i].swap(0, Ordering::Relaxed));
     if src + dst > 0 {
         let pct = |out: u64, all: u64| if all == 0 { 0.0 } else { 100.0 * out as f64 / all as f64 };
