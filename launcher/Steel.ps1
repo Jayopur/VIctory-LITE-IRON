@@ -231,30 +231,46 @@ $checkRefresh.Location = New-Object System.Drawing.Point(16, 146)
 # ---- Machine tier: one click sets the profile, console and the tier's switches.
 # Keys a tier owns: picking a tier sets these (or clears them to the profile's
 # default); every other override is left as it is.
+# Everything built to take load off the graphics card, the CPU and RAM: on in
+# every tier, so every tester gets it. (Label, variable, value.)
+$Relief = @(
+  @('Gathering (game memory kept in one piece)', 'VICTORY_GATHER', '2'),
+  @('Card steps (GPU reads done on the GPU)', 'VICTORY_CARD_STEPS', '2'),
+  @('GPU-side constants (no CPU waits)', 'VICTORY_ROOT_CBV_GPU', '1'),
+  @('Window reuse (no double copies)', 'VICTORY_WINDOW_REUSE', '1'),
+  @('Heat map placement (hot memory on the card, cold off it)', 'VICTORY_HEAT_PLACE', '1'),
+  @('Learned memory scores kept between sessions', 'VICTORY_HEAT_KEEP', '1')
+)
 $TierKeys = @('VICTORY_TEXTURE_MAX_DIM', 'VICTORY_TEXTURE_MAX_DIM_AUX', 'VICTORY_VRAM_BUDGET_MB', 'VICTORY_RENDER_SCALE',
   'VICTORY_DISPLAY_MODE', 'VICTORY_PIN_MB', 'VICTORY_WIDE_THREADS', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_TEXTURE_STAGE_MB',
-  'VICTORY_TEXTURE_AWAY_MS', 'VICTORY_WINDOW_REUSE', 'VICTORY_CARD_STEPS', 'VICTORY_GATHER')
+  'VICTORY_TEXTURE_AWAY_MS') + @($Relief | ForEach-Object { $_[1] })
 $Tiers = [ordered]@{
   'LOW' = @{
-    What = '4 GB graphics card or less, 16 GB RAM or less (laptops, older desktops). Measured on an RTX 3050 Ti laptop: ~7.5 FPS.'
+    What = '4 GB graphics card or less, 16 GB RAM or less (laptops, older desktops). Measured on an RTX 3050 Ti laptop: ~12 FPS.'
+    Looks = 'Textures up to 256 px, game drawn at 60% of 1600x900, Series S.'
     Profile = '4 GB VRAM / 16 GB RAM (Play-4GB-VRAM.cmd)'; Console = 'series-s'
     Set = @{ VICTORY_TEXTURE_MAX_DIM = '256'; VICTORY_TEXTURE_MAX_DIM_AUX = '128'; VICTORY_VRAM_BUDGET_MB = '3000'; VICTORY_RENDER_SCALE = '0.6'
       VICTORY_DISPLAY_MODE = '1600x900'; VICTORY_PIN_MB = '384'; VICTORY_WIDE_THREADS = '12'; VICTORY_TEXTURE_ROOM_PERCENT = '85'
-      VICTORY_TEXTURE_STAGE_MB = '128'; VICTORY_TEXTURE_AWAY_MS = '8000'; VICTORY_WINDOW_REUSE = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_GATHER = '2' }
+      VICTORY_TEXTURE_STAGE_MB = '128'; VICTORY_TEXTURE_AWAY_MS = '8000' }
   }
   'MID' = @{
-    What = '6-8 GB graphics card, 16-32 GB RAM (RTX 3060 Ti / 4060 / RX 6600 class). Series S profile, sharper textures.'
+    What = '6-8 GB graphics card, 16-32 GB RAM (RTX 3060 Ti / 4060 / RX 6600 class).'
+    Looks = 'Textures up to 1024 px, game drawn at 75% of 1920x1080, Series S.'
     Profile = '4 GB VRAM / 16 GB RAM (Play-4GB-VRAM.cmd)'; Console = 'series-s'
     Set = @{ VICTORY_TEXTURE_MAX_DIM = '1024'; VICTORY_TEXTURE_MAX_DIM_AUX = '512'; VICTORY_RENDER_SCALE = '0.75'
-      VICTORY_DISPLAY_MODE = '1920x1080'; VICTORY_WINDOW_REUSE = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_GATHER = '2' }
+      VICTORY_DISPLAY_MODE = '1920x1080' }
   }
   'HIGH' = @{
-    What = '10 GB graphics card or more, 32 GB RAM (RTX 3080 / 4070 / 5070 class). Full textures, Series X profile.'
+    What = '10 GB graphics card or more, 32 GB RAM (RTX 3080 / 4070 / 5070 class).'
+    Looks = 'Full textures, full resolution at 1920x1080, Series X.'
     Profile = 'Upstream high VRAM (Play-VIctory.cmd)'; Console = 'series-x'
-    Set = @{ VICTORY_DISPLAY_MODE = '1920x1080'; VICTORY_CARD_STEPS = '2'; VICTORY_GATHER = '2' }
+    Set = @{ VICTORY_DISPLAY_MODE = '1920x1080' }
   }
 }
+foreach ($t in $Tiers.Values) { foreach ($r in $Relief) { $t.Set[$r[1]] = $r[2] } }
 $SteelFile = Join-Path $DataDir 'steel.json'
+# Raised whenever the tiers' settings change: a saved tier is applied again.
+$TierVersion = 2
 
 # The PC's graphics memory (the largest card's; nvidia-smi, else the display
 # adapters' registry entries, which hold 64-bit sizes) and RAM, in GB.
@@ -281,7 +297,7 @@ function Get-SuggestedTier($hw) {
   return 'LOW'
 }
 
-$tierCard = New-Card 'YOUR MACHINE' 170
+$tierCard = New-Card 'YOUR MACHINE - PICK ONE, EVERYTHING ELSE IS FILLED IN FOR YOU' 236
 $tierButtons = @{}
 $tx = 16
 foreach ($t in $Tiers.Keys) {
@@ -293,9 +309,11 @@ foreach ($t in $Tiers.Keys) {
 }
 $tierWhat = New-Lbl '' $F.Base $Pal.Text
 $tierWhat.Location = New-Object System.Drawing.Point(16, 98); $tierWhat.MaximumSize = New-Object System.Drawing.Size(720, 0)
+$tierSet = New-Lbl '' $F.Small $Pal.Good
+$tierSet.Location = New-Object System.Drawing.Point(16, 126); $tierSet.MaximumSize = New-Object System.Drawing.Size(720, 0)
 $tierDetected = New-Lbl '' $F.Small $Pal.Muted
-$tierDetected.Location = New-Object System.Drawing.Point(16, 136)
-$tierCard.Controls.AddRange([System.Windows.Forms.Control[]]@($tierWhat, $tierDetected))
+$tierDetected.Location = New-Object System.Drawing.Point(16, 204)
+$tierCard.Controls.AddRange([System.Windows.Forms.Control[]]@($tierWhat, $tierSet, $tierDetected))
 
 function Show-Tier([string]$t) {
   foreach ($k in $tierButtons.Keys) {
@@ -303,7 +321,13 @@ function Show-Tier([string]$t) {
     $tierButtons[$k].BackColor = if ($on) { $Pal.Accent } else { $Pal.Card }
     $tierButtons[$k].FlatAppearance.BorderColor = if ($on) { $Pal.Accent } else { $Pal.Edge }
   }
-  $tierWhat.Text = if ($t -and $Tiers.Contains($t)) { $Tiers[$t].What } else { 'Pick the tier that matches this PC.' }
+  if ($t -and $Tiers.Contains($t)) {
+    $tierWhat.Text = $Tiers[$t].What
+    $tierSet.Text = "Set for you: $($Tiers[$t].Looks)`r`nOn: " + (($Relief | ForEach-Object { $_[0] }) -join '; ') + '.'
+  } else {
+    $tierWhat.Text = 'Pick the tier that matches this PC.'
+    $tierSet.Text = ''
+  }
 }
 
 # Applies tier `t`: profile, console, the tier's keys; saves which tier it was.
@@ -319,7 +343,7 @@ function Set-Tier([string]$t) {
   $state.profile = $tier.Profile; $state.console = $tier.Console
   Fill-Grid; Fill-Switches; Update-Preview
   Save-Settings $state
-  try { (@{ tier = $t } | ConvertTo-Json) | Set-Content -LiteralPath $SteelFile -Encoding UTF8 } catch {}
+  try { (@{ tier = $t; version = $TierVersion } | ConvertTo-Json) | Set-Content -LiteralPath $SteelFile -Encoding UTF8 } catch {}
   Show-Tier $t
   Say "$t settings applied: profile, console and $($tier.Set.Count) switches. Your other overrides are kept." $Pal.Good
 }
@@ -365,7 +389,9 @@ $tuning = $pages['Tuning']
 $Switches = @(
   @{ N = 'VICTORY_CARD_STEPS'; L = 'Card steps'; K = 'toggle'; On = '2'; Off = '0'; D = 'Reads of memory the GPU is still writing are done on the GPU, behind that work, instead of making the CPU wait.'; M = 'Measured: 6.4 -> 7.6 FPS (best so far)'; MC = 'Good' },
   @{ N = 'VICTORY_GATHER'; L = 'Gathering (Native Frame Gen Engine)'; K = 'toggle'; On = '2'; Off = ''; D = 'Each stretch of game memory gets one continuous backing; pages move into place as the game maps them, aliased ones too.'; M = 'Measured: 8.3 -> 12.5 FPS (card 99 -> 67 ms a frame)'; MC = 'Good' },  @{ N = 'VICTORY_FRAME_GEN'; L = 'Frame generation (Native Frame Gen Engine)'; K = 'toggle'; On = '1'; Off = ''; D = 'A made frame between every two real ones, the interface laid over unwarped. Adds half a frame of delay; below ~20 real FPS motion is too large to follow cleanly.'; M = 'Experimental: ~2x frames shown, costs ~1 real FPS, wobbles at low FPS'; MC = 'Warn' },
-  @{ N = 'VICTORY_ROOT_CBV_GPU'; L = 'GPU-side constants'; K = 'toggle'; On = '1'; Off = ''; D = 'Draw constants the GPU itself wrote are read from the GPU copy, not copied by the CPU (removes the last forced waits).'; M = 'Experimental: being measured'; MC = 'Warn' },
+  @{ N = 'VICTORY_ROOT_CBV_GPU'; L = 'GPU-side constants'; K = 'toggle'; On = '1'; Off = ''; D = 'Draw constants the GPU itself wrote are read from the GPU copy, not copied by the CPU (removes the last forced waits).'; M = 'Measured: CPU waits for the GPU gone; on in every tier'; MC = 'Good' },
+  @{ N = 'VICTORY_HEAT_PLACE'; L = 'Heat map placement'; K = 'toggle'; On = '1'; Off = ''; D = 'Counts how often each piece of game memory is read and written; read-mostly memory gets a copy on the card, cold and write-mostly memory stays off it.'; M = 'On in every tier; limited by a full 4 GB card'; MC = 'Good' },
+  @{ N = 'VICTORY_HEAT_KEEP'; L = 'Keep learned scores'; K = 'toggle'; On = '1'; Off = ''; D = 'Saves those counts by content when the game closes and starts from them next time.'; M = 'On in every tier'; MC = 'Good' },
   @{ N = 'VICTORY_WINDOW_REUSE'; L = 'Window reuse'; K = 'toggle'; On = '1'; Off = ''; D = 'The same game memory is not copied twice under two names.'; M = 'Measured: +15% while the PC was paging'; MC = 'Good' },
   @{ N = 'VICTORY_COMPUTE_QUEUE'; L = 'Compute queue (0-3)'; K = 'number'; D = 'Runs the game''s compute work on a second GPU queue. 1 same order, 2 free endings, 3 GPU-side waits.'; M = 'Experimental: no gain until forced waits are gone'; MC = 'Warn' },
   @{ N = 'VICTORY_SUBMIT_FRAMES'; L = 'Frames ahead (1-2)'; K = 'number'; D = 'Lets the CPU prepare the next frame while the GPU draws this one.'; M = 'Measured: no gain yet (7.7 vs 7.6)'; MC = 'Muted' },
@@ -659,14 +685,29 @@ $form.Add_Activated({
 $form.Add_FormClosing({ if ((Get-SettingsStamp) -eq $script:settingsStamp) { Sync-State; Save-Settings $state } })
 
 Fill-Grid; Fill-Switches; Update-Preview; Update-Check
-# The tier picked before, else none (the suggestion is shown, not applied).
+# The tier picked before; the first time, the one suggested for this PC,
+# applied. A tier saved by an older launcher is applied again once, so its
+# settings are this version's.
 $hw = Get-Hardware
 $suggested = Get-SuggestedTier $hw
 $tierDetected.Text = "Detected: $($hw.Gpu), $($hw.Vram) GB graphics memory, $($hw.Ram) GB RAM.  Suggested: $suggested"
-$savedTier = ''
-try { if (Test-Path -LiteralPath $SteelFile) { $savedTier = [string](Get-Content -LiteralPath $SteelFile -Raw | ConvertFrom-Json).tier } } catch {}
-Show-Tier $savedTier
-if (-not $savedTier) { Say "Pick your machine on the Play page (suggested for this PC: $suggested)." $Pal.Warn }
+$savedTier = ''; $savedVersion = 0
+try {
+  if (Test-Path -LiteralPath $SteelFile) {
+    $saved = Get-Content -LiteralPath $SteelFile -Raw | ConvertFrom-Json
+    $savedTier = [string]$saved.tier
+    if ($saved.version) { $savedVersion = [int]$saved.version }
+  }
+} catch {}
+if (-not $Tiers.Contains($savedTier)) {
+  Set-Tier $suggested
+  Say "First start: $suggested settings applied for this PC ($($hw.Vram) GB graphics memory). Pick another tier above if it does not fit." $Pal.Good
+} elseif ($savedVersion -lt $TierVersion) {
+  Set-Tier $savedTier
+  Say "$savedTier settings updated to this version's (new memory and CPU savings are on)." $Pal.Good
+} else {
+  Show-Tier $savedTier
+}
 if (-not $pages.Contains($Page)) { $Page = 'Play' }
 Show-Page $Page
 $form.Add_Shown({ Show-Page $Page })

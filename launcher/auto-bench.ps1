@@ -17,7 +17,10 @@ param(
   [string]$Unset = '',
   [int]$Skip = 30,
   [int]$Window = 120,
-  [switch]$Profile
+  [switch]$Profile,
+  # Another profile script and console than the launcher's (e.g. -PlayScript Play-VIctory.cmd -Console series-x).
+  [string]$PlayScript = '',
+  [string]$Console = ''
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -42,12 +45,13 @@ if (-not $env_.Contains('VICTORY_LOG')) { $env_['VICTORY_LOG'] = 'warn,victory_g
 # The launcher's profile script and its argument ("... (Play-4GB-VRAM.cmd 8gb)"); the 4 GB one if none is named.
 $play, $playArg = 'Play-4GB-VRAM.cmd', ''
 if ([string]$settings.profile -match '\((Play-[\w-]+\.cmd)(?: (\w+))?\)') { $play = $Matches[1]; if ($Matches[2]) { $playArg = $Matches[2] } }
+if ($PlayScript) { $play, $playArg = $PlayScript, '' }
 $psi = New-Object Diagnostics.ProcessStartInfo $env:ComSpec, ('/c ""{0}" {1} >nul 2>&1"' -f (Join-Path $repo $play), $playArg)
 $psi.WorkingDirectory = $repo
 $psi.UseShellExecute = $false
 foreach ($k in $env_.Keys) { $psi.EnvironmentVariables[$k] = $env_[$k] }
 $psi.EnvironmentVariables['VICTORY_GAME_EXE'] = $settings.gameExe
-$psi.EnvironmentVariables['VICTORY_CONSOLE_MODEL'] = $settings.console
+$psi.EnvironmentVariables['VICTORY_CONSOLE_MODEL'] = if ($Console) { $Console } else { $settings.console }
 # The card should be idle before a run: anything else on it skews the numbers
 # (a hidden miner held 2.3 GB of it once).
 $used = & nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits 2>$null

@@ -129,7 +129,7 @@ pub(crate) fn high() -> bool {
 /// pages, placed over private pages, then refused: not one run of a
 /// section nor private memory committed whole, pages not committed, by the
 /// host, over the cap.
-static HIGH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static HIGH: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// [`high`]'s placement of `[start, start + len)`, above 4 GiB.
 fn place_high(start: u64, len: u64, window: bool) -> Option<Placed> {
@@ -143,7 +143,7 @@ fn place_high(start: u64, len: u64, window: bool) -> Option<Placed> {
     let host = crate::host::host()?;
     let at = start & !(K64 - 1);
     let bytes = (start + len).next_multiple_of(K64) - at;
-    let got = match crate::inplace::beside(at as usize, bytes as usize) {
+    let got = match crate::inplace::beside_gathered(at as usize, bytes as usize) {
         Some(ours) => {
             if !committed(ours, bytes as usize) {
                 HIGH[3].fetch_add(1, Ordering::Relaxed);
@@ -162,6 +162,7 @@ fn place_high(start: u64, len: u64, window: bool) -> Option<Placed> {
                 }
                 Err(None) => {
                     HIGH[2].fetch_add(1, Ordering::Relaxed);
+                    HIGH[6].fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
                 Err(Some(e)) => Err(e),
@@ -169,6 +170,26 @@ fn place_high(start: u64, len: u64, window: bool) -> Option<Placed> {
         }
         None => {
             HIGH[2].fetch_add(1, Ordering::Relaxed);
+            let (cover, views, sections, missing) = crate::inplace::why_not_run(at as usize, bytes as usize);
+            let n = match cover {
+                crate::inplace::Cover::Holes => HIGH[7].fetch_add(1, Ordering::Relaxed),
+                _ => HIGH[8].fetch_add(1, Ordering::Relaxed),
+            } + 1;
+            if n <= 12 || n.is_power_of_two() {
+                const WINDOW: u64 = 64 << 20;
+                tracing::warn!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    window,
+                    ?cover,
+                    views,
+                    section_mb = ?sections,
+                    pages_unshown = missing,
+                    crosses_64mib = at / WINDOW != (at + bytes - 1) / WINDOW,
+                    n,
+                    "title memory above 4 GiB not one run of a section: a copy instead"
+                );
+            }
             return None;
         }
     };
@@ -404,6 +425,11 @@ pub(crate) fn log(frames: f64) {
                 refused_not_committed = h[3],
                 refused_by_host = h[4],
                 refused_over_cap = h[5],
+                over_holes = crate::inplace::OVER_HOLES.load(Ordering::Relaxed),
+                holes_why = ?crate::inplace::HOLES_WHY.iter().map(|w| w.load(Ordering::Relaxed)).collect::<Vec<_>>(),
+                of_them_private_not_whole = h[6],
+                of_them_holes = h[7],
+                of_them_scattered = h[8],
                 "title memory above 4 GiB in place (VICTORY_PORT_HIGH=1): placed since the start, no host copies for them"
             );
         }

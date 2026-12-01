@@ -13,7 +13,7 @@ lives, how its work runs on the card, and how many frames reach the screen. It g
 | 3 | **Heat map + placement**: per-page reads and writes on the frame clock; read-mostly copies to VRAM, cold and write-mostly kept off | `VICTORY_HEAT_PLACE=1` | built; limited by full 4 GB VRAM |
 | 4 | **Persistence**: scores saved by content hash, reloaded and blended | `VICTORY_HEAT_KEEP=1` | built |
 | 5 | **Card meter**: GPU time per list and per pipeline | always on (`VICTORY_CARD_METER_PIPELINES=1` for the table) | built |
-| 6 | **Direct card reads** of gathered memory (no copy) | `VICTORY_PORT_HIGH=1` | built; needs runs unbroken by aliases |
+| 6 | **Direct card reads** of gathered memory (no copy) | `VICTORY_PORT_HIGH=1` | built, off: no gain yet (see below) |
 | 7 | Frame graph, inferred from repeating frames: queue moves, barrier cuts, render-target sharing | | next |
 | 8 | Optimizer: one objective (frame time), A/B on live frames, rollback | | planned |
 | 9 | Pipeline prewarm: build the pipelines a run used at the next launch (fewer dropped draws) | | planned |
@@ -51,3 +51,23 @@ Never moved in either mode: a page DirectStorage is writing.
 
 Windows are 64 MiB (`VICTORY_GATHER_MB`): with 4 MiB, every buffer crossing a 4 MiB line was two sections,
 which the card cannot open as one (10,739 refusals in a run).
+
+## Layer 6: why direct card reads still refuse most ranges
+
+Measured with full gathering (`VICTORY_GATHER=2`, `VICTORY_PORT_HIGH=1`), one run: ~1,150 ranges placed over
+a section, ~9,400 refused. The refusal log (`title memory above 4 GiB not one run of a section`) and the
+summary line's `of_them_*` / `holes_why` counters give the split:
+
+- **Holes (~62 %):** 512 KiB to 3 MiB ranges with 1 to 30 pages the title has not mapped. A range whose
+  mapped pages are all at their own slots of one gathering window is now opened anyway, its empty slots
+  committed (`inplace::run_over_holes`); a slot still held by a page shown elsewhere is refused. That
+  placed only ~165-240 more, because in most holed ranges something else is wrong too (`holes_why`):
+  a page from **another section** (5,694: the spare pool, or an aliased page that hit its move limit),
+  or **an alias of another slot** of the same window (2,637), or an empty slot **shown elsewhere** (1,065).
+- **Scattered (~29 %):** all pages mapped but from more than one place: the same causes without holes.
+- **Private memory not committed whole (~9 %).**
+
+So the next step for direct reads is aliasing itself: the title shows one page at two addresses on purpose,
+and a gathered window can only hold it at one of them. Options: open such ranges as tiled (reserved)
+resources with per-page mappings (`UpdateTileMappings` over a heap of the section), or keep them on the
+copy path and place only alias-free ranges. Until then layer 6 stays off.

@@ -295,6 +295,10 @@ struct Views {
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
+    /// Sections whose page k shows at window base + k * 64 KiB and nowhere
+    /// else in the window (the runtime's gathering): a page of the window
+    /// no view shows is that section's own empty slot.
+    gathered: Vec<usize>,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
@@ -307,6 +311,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
+    gathered: Vec::new(),
     whole: Vec::new(),
 });
 
@@ -326,14 +331,84 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
+    v.gathered.retain(|&s| s != section);
     v.sections.push((section, bytes, committed));
 }
+
+/// The section just made ([`title_memory_section`]) is a gathering window:
+/// its page k only ever shows at the window's base + k * 64 KiB.
+pub fn title_memory_gathered_section(section: usize) {
+    let mut v = views_mut();
+    if !v.gathered.contains(&section) {
+        v.gathered.push(section);
+    }
+}
+
+/// `[at, at + len)` with some pages unmapped, all the mapped ones at their
+/// own slots of one gathering window ([`title_memory_gathered_section`]):
+/// the section and the offset of `at` in it. The unmapped pages are that
+/// section's empty slots; the title maps nothing else there without the
+/// placement over it going first (`crate::watch::title_memory_changed`).
+fn run_over_holes(v: &Views, at: usize, len: usize) -> Option<(usize, u64)> {
+    if v.gathered.is_empty() {
+        return None;
+    }
+    let end = at.saturating_add(len.max(1));
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut found: Option<(usize, i128)> = None;
+    for (&base, &(_, section, offset)) in v.views.range(first.unwrap_or(at)..end) {
+        let delta = base as i128 - offset as i128;
+        match found {
+            None if v.gathered.contains(&section) => found = Some((section, delta)),
+            None => {
+                HOLES_WHY[0].fetch_add(1, Relaxed);
+                return None;
+            }
+            Some((s, d)) if s == section && d == delta => {}
+            Some((s, _)) => {
+                HOLES_WHY[if s == section { 1 } else { 2 }].fetch_add(1, Relaxed);
+                return None;
+            }
+        }
+    }
+    let (section, delta) = found?;
+    let offset = u64::try_from(at as i128 - delta).ok()?;
+    let bytes = v.sections.iter().find(|s| s.0 == section)?.1;
+    if offset + len as u64 > bytes {
+        HOLES_WHY[3].fetch_add(1, Relaxed);
+        return None;
+    }
+    // An unmapped page's slot must be shown nowhere: a page that stopped
+    // moving for its aliases may still hold it while the title sees it at
+    // another address, and the card's writes there would reach it.
+    let mut page = at & !(K64 - 1);
+    while page < end {
+        let here = offset + (page - at) as u64;
+        let mapped_here = v.pages.get(&(section, here)).is_some_and(|shown| shown.contains(&page));
+        if !mapped_here && v.pages.get(&(section, here)).is_some_and(|shown| !shown.is_empty()) {
+            HOLES_WHY[4].fetch_add(1, Relaxed);
+            return None;
+        }
+        page += K64;
+    }
+    Some((section, offset))
+}
+
+/// Why [`run_over_holes`] said no, since the start: a view of a section not
+/// gathered; a page of the window shown at another slot (an alias); a page
+/// of another section; past the section's end; an empty slot shown elsewhere.
+pub(crate) static HOLES_WHY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Gathered ranges with unmapped pages opened in place, since the start.
+pub(crate) static OVER_HOLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        v.gathered.retain(|&s| s != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -540,6 +615,28 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
     if one { Cover::Run(first.0, first.1) } else { Cover::Scattered }
 }
 
+/// Why `[at, at + len)` is not one run of a section, for the record: its
+/// cover, the views over it, the distinct sections among them with their
+/// sizes in MiB, and the pages of it no view shows.
+pub(crate) fn why_not_run(at: usize, len: usize) -> (Cover, usize, Vec<u64>, usize) {
+    let v = views();
+    let cover = cover_in(&v.views, at, len);
+    let end = at.saturating_add(len.max(1));
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+    let mut n = 0;
+    let mut sections: Vec<usize> = Vec::new();
+    let mut shown = 0usize;
+    for (&base, &(bytes, section, _)) in v.views.range(first.unwrap_or(at)..end) {
+        n += 1;
+        if !sections.contains(&section) {
+            sections.push(section);
+        }
+        shown += base.saturating_add(bytes).min(end) - base.max(at);
+    }
+    let sizes = sections.iter().map(|s| v.sections.iter().find(|x| x.0 == *s).map_or(0, |x| x.1 >> 20)).collect();
+    (cover, n, sizes, (end - at).saturating_sub(shown).div_ceil(K64))
+}
+
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
@@ -588,20 +685,47 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
+    beside_in(at, len, false)
+}
+
+/// [`beside`], also over a gathering window's range with unmapped pages
+/// ([`run_over_holes`]), whose empty slots are committed so the card may
+/// open the whole range.
+pub(crate) fn beside_gathered(at: usize, len: usize) -> Option<usize> {
+    beside_in(at, len, true)
+}
+
+fn beside_in(at: usize, len: usize, holes: bool) -> Option<usize> {
+    let run = |v: &Views| match cover_in(&v.views, at, len) {
+        Cover::Run(section, offset) => Some((section, offset, false)),
+        _ if holes => run_over_holes(v, at, len).map(|(s, o)| (s, o, true)),
+        _ => None,
+    };
+    let fill = |base: usize, offset: u64, over_holes: bool| -> Option<usize> {
+        if base == 0 {
+            return None;
+        }
+        let ours = base + offset as usize;
+        if over_holes {
+            // SAFETY: pages of our own view of a reserved section; committing
+            // what is committed already changes nothing.
+            if unsafe { mem::VirtualAlloc(ours as *const c_void, len, mem::MEM_COMMIT, mem::PAGE_READWRITE) }.is_null() {
+                return None;
+            }
+            OVER_HOLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(ours)
+    };
     let known = {
         let v = views();
-        let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-            return None;
-        };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
+        let (section, offset, over_holes) = run(&v)?;
+        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset, over_holes))
     };
-    if let Some((base, offset)) = known {
-        return (base != 0).then(|| base + offset as usize);
+    if let Some((base, offset, over_holes)) = known {
+        return fill(base, offset, over_holes);
     }
     let mut v = views_mut();
-    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-        return None;
-    };
+    let (section, offset, over_holes) = run(&v)?;
     let base = match v.whole.iter().find(|w| w.0 == section) {
         Some(w) => w.1,
         None => {
@@ -616,7 +740,8 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
             base
         }
     };
-    (base != 0).then(|| base + offset as usize)
+    drop(v);
+    fill(base, offset, over_holes)
 }
 
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),

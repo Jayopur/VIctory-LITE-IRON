@@ -1475,6 +1475,7 @@ fn gather(physical: &mut Physical, base: usize, pages: &[usize]) {
                     GATHERED[5].fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
+                victory_gpu::title_memory_gathered_section(section.handle as usize);
                 windows.insert(w, (section, vec![0; wp].into_boxed_slice()));
             }
             let Some((section, owners)) = windows.get_mut(&w) else { continue };
