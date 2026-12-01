@@ -1154,6 +1154,7 @@ fn create() -> windows::core::Result<Host> {
             let nvidia = crate::indirect::vendor(&device) == Some(0x10DE);
             victory_shader::emit::set_host_nvidia(nvidia);
             tracing::info!(nvidia, "host float forms for NVIDIA (VICTORY_HOST_FLOAT)");
+            tracing::info!(allocator = crate::heap::name(), "the process's allocator (VICTORY_ALLOC)");
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -7762,6 +7763,113 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// `VICTORY_PREFETCH=1`: before a submission's refreshes copy title memory,
+/// one `PrefetchVirtualMemory` asks the system to bring every page of their
+/// ranges back from the page file at once. On a 16 GB laptop that pages all
+/// through play, the refreshes copied ~25 MB a frame at about 1.7 GB/s on
+/// 8-12 threads, each thread faulting its pages in one at a time; a single
+/// batched read lets the disk work ahead of them. Pages already in memory
+/// cost nothing. Counted in [`PREFETCHED`] (calls, bytes asked,
+/// microseconds), said with the stage line.
+fn prefetch_title(ranges: impl Iterator<Item = (usize, usize)>) {
+    use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PREFETCH").is_some_and(|v| v == "1")) {
+        return;
+    }
+    const PAGE: usize = 4096;
+    let mut entries: Vec<WIN32_MEMORY_RANGE_ENTRY> = Vec::new();
+    let mut bytes = 0u64;
+    for (from, to) in ranges {
+        if to <= from {
+            continue;
+        }
+        let start = from & !(PAGE - 1);
+        let end = to.next_multiple_of(PAGE);
+        entries.push(WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: start as *mut _, NumberOfBytes: end - start });
+        bytes += (end - start) as u64;
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    // SAFETY: ranges of the title's own address space; the call only reads
+    // pages in where they are committed, and asks nothing of the others.
+    unsafe {
+        PrefetchVirtualMemory(windows_sys::Win32::System::Threading::GetCurrentProcess(), entries.len(), entries.as_ptr(), 0);
+    }
+    PREFETCHED[0].fetch_add(1, Ordering::Relaxed);
+    PREFETCHED[1].fetch_add(bytes, Ordering::Relaxed);
+    PREFETCHED[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Of [`prefetch_title`]: calls, bytes asked, microseconds.
+static PREFETCHED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `VICTORY_FAULT_CENSUS=1`: where the refreshes' page faults would land.
+/// For each refresh about to run, up to four pages spread over its range are
+/// asked about (`QueryWorkingSetEx`, no page touched): the title's page (the
+/// source) and the copy's CPU side (the destination), whether each is in the
+/// process's memory. Said per frame line as the share of each not in memory.
+///
+/// `VICTORY_PREFETCH=1` asked for whole ranges: 4-4.7 GB a frame, ~200 ms,
+/// the frame rate halved. Pages the title just wrote are in memory, so a
+/// prefetch can only help where something else is not: this says what.
+fn fault_census<'a>(spans: impl Iterator<Item = (&'a crate::shadow::Shadow, usize, usize)>) {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_CENSUS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    const PAGE: usize = 4096;
+    // (address, answer) pairs, sources then destinations, and which is which.
+    let mut asked: Vec<[usize; 2]> = Vec::new();
+    let mut is_dest: Vec<bool> = Vec::new();
+    for (shadow, from, to) in spans.take(4096) {
+        if to <= from {
+            continue;
+        }
+        let pages = (to - from).div_ceil(PAGE).max(1);
+        let step = (pages / 4).max(1);
+        for k in (0..pages).step_by(step).take(4) {
+            let at = (from + k * PAGE) & !(PAGE - 1);
+            asked.push([at, 0]);
+            is_dest.push(false);
+            if let Some(dest) = shadow.cpu_side_at(from + k * PAGE) {
+                asked.push([dest & !(PAGE - 1), 0]);
+                is_dest.push(true);
+            }
+        }
+    }
+    if asked.is_empty() {
+        return;
+    }
+    // SAFETY: our own process; `asked` holds that many entries of two words,
+    // as the call fills them in.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            asked.as_mut_ptr().cast(),
+            (asked.len() * 16) as u32,
+        )
+    } != 0;
+    if !ok {
+        return;
+    }
+    for (a, &dest) in asked.iter().zip(&is_dest) {
+        let i = if dest { 2 } else { 0 };
+        FAULTS[i].fetch_add(1, Ordering::Relaxed);
+        // Bit 0: the page is in the process's memory.
+        if a[1] & 1 == 0 {
+            FAULTS[i + 1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Of [`fault_census`]: source pages asked, of them not in memory;
+/// destination pages asked, of them not in memory.
+static FAULTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// The submitting thread's preparing, in every build, by stage, in
 /// nanoseconds since the last frame line ([`PrepParts`]): finding and asking
 /// what the title wrote; putting its bytes under flights' writes; the lists'
@@ -7793,6 +7901,23 @@ fn prep_parts_line(frames: f64) {
          card's memory and declared writes, {:.1} waiting for the heaps' records",
         ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]
     );
+    let [src, src_out, dst, dst_out] = [0, 1, 2, 3].map(|i| FAULTS[i].swap(0, Ordering::Relaxed));
+    if src + dst > 0 {
+        let pct = |out: u64, all: u64| if all == 0 { 0.0 } else { 100.0 * out as f64 / all as f64 };
+        tracing::info!(
+            "fault census per frame line (VICTORY_FAULT_CENSUS): title pages to copy not in memory {:.1}% of {src}, copies' CPU-side pages not in memory {:.1}% of {dst}",
+            pct(src_out, src),
+            pct(dst_out, dst)
+        );
+    }
+    let [calls, bytes, us] = [0, 1, 2].map(|i| PREFETCHED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if calls > 0.0 {
+        tracing::info!(
+            "prefetch per frame (VICTORY_PREFETCH): {calls:.1} calls asking {:.1} MB of title memory, {:.2} ms",
+            bytes / 1e6,
+            us / 1e3
+        );
+    }
 }
 
 /// Counts into [`SPLIT`].
@@ -8243,6 +8368,7 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        shadow.note_refresh(copied);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -8323,6 +8449,8 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
+        prefetch_title(spans.iter().map(|r| (r.1, r.2)));
+        fault_census(spans.iter().map(|r| (&*r.0, r.1, r.2)));
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
@@ -8485,6 +8613,8 @@ impl Batch {
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
+        prefetch_title(self.refreshes.iter().map(|r| (r.1, r.2)));
+        fault_census(self.refreshes.iter().map(|r| (&*r.0, r.1, r.2)));
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self

@@ -86,6 +86,10 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// For the usage census (`crate::usage`): asks by submissions, refreshes
+    /// that copied bytes, the bytes they copied, the bytes shaders were
+    /// declared to write, and the moment the copy was made.
+    pub(crate) usage: [AtomicU64; 5],
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -487,6 +491,18 @@ fn window_card_most() -> u64 {
     })
 }
 
+/// The share of the card's budget, in percent, under which windows still get
+/// a side in the card's memory (`VICTORY_CARD_WINDOWS_PERCENT`, 80; 50 to 98).
+/// At 80 a 4 GB card never gave one: its use stands near the budget. A usage
+/// census of such a laptop found half the card's asks of copies in the PC's
+/// memory in their hottest 276 MB, with 300-400 MB of the budget free.
+fn window_room_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WINDOWS_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(80, |p| p.clamp(50, 98))
+    })
+}
+
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -537,7 +553,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_room_percent()
     {
         return None;
     }
@@ -573,7 +589,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_room_percent()
     {
         return None;
     }
@@ -3080,6 +3096,40 @@ impl Shadow {
     }
 
     /// The copy's own number (see the field).
+    /// Where title byte `address` lands in the copy's CPU side, if the copy
+    /// has one there (for the fault census, `crate::host`).
+    pub(crate) fn cpu_side_at(&self, address: usize) -> Option<usize> {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        (!self.data.is_null() && self.place.is_none() && (start..end).contains(&address))
+            .then(|| self.data as usize + (address - start))
+    }
+
+    /// For the usage census: a refresh asked by a submission that copied
+    /// `copied` bytes.
+    pub(crate) fn note_refresh(&self, copied: usize) {
+        // (Asks are counted where submissions look for something new,
+        // [`Shadow::nothing_new`]; a refresh that copies is counted here.)
+        if copied > 0 {
+            self.usage[1].fetch_add(1, Ordering::Relaxed);
+            self.usage[2].fetch_add(copied as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// For the usage census: what the copy is: start, bytes, a window outside
+    /// buffers, in the card's memory, title memory write-combined, in card
+    /// memory the CPU maps, in place.
+    pub(crate) fn usage_kind(&self) -> (u64, u64, bool, bool, bool, bool, bool) {
+        (
+            self.start,
+            self.len,
+            self.window,
+            self.card.is_some(),
+            self.wc.load(Ordering::Relaxed) == 2,
+            self.mapped,
+            self.place.is_some(),
+        )
+    }
+
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -3153,6 +3203,13 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            usage: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(crate::host::moment()),
+            ],
             card: None,
             window: false,
             changes_only: Default::default(),
@@ -3232,6 +3289,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        self.usage[3].fetch_add(len as u64, Ordering::Relaxed);
         if self.place.is_some() {
             return;
         }
@@ -3916,6 +3974,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        self.usage[0].fetch_add(1, Ordering::Relaxed);
         if self.place.is_some() {
             return true;
         }
@@ -4630,7 +4689,7 @@ impl Shadow {
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
-        let shadow = Arc::new(shadow);
+        let shadow = crate::usage::registered(Arc::new(shadow));
         std::mem::forget(shadow.clone());
         shadow
     }
@@ -5179,11 +5238,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(crate::usage::registered(Arc::new(Shadow::placed(placed, key.0, len, false))));
             return entry.shadow.clone();
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(crate::usage::registered(Arc::new(Shadow::placed(placed, key.0, len, false))));
             return entry.shadow.clone();
         }
         // Place card buffers with plain host-heap CPU backing when
@@ -5251,7 +5310,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
-        let shadow = Arc::new(shadow);
+        let shadow = crate::usage::registered(Arc::new(shadow));
         if shadow.card.is_some() {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
@@ -5475,7 +5534,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         size: len,
     });
-    let shadow = Arc::new(shadow);
+    let shadow = crate::usage::registered(Arc::new(shadow));
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     Some(shadow)
 }
@@ -5531,7 +5590,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        let shadow = crate::usage::registered(Arc::new(Shadow::placed(placed, start, len, true)));
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
@@ -5544,7 +5603,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
+        let shadow = crate::usage::registered(Arc::new(shadow));
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
@@ -5578,7 +5637,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
-    let shadow = Arc::new(shadow);
+    let shadow = crate::usage::registered(Arc::new(shadow));
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     }
@@ -5669,7 +5728,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let shadow = crate::usage::registered(Arc::new(Shadow::new(buffer, data, gpu, address, len)));
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
