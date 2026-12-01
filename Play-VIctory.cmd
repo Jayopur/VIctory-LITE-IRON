@@ -9,17 +9,26 @@ if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
 rem VICTORY_GAME_EXE (set by Launcher.cmd, or by hand) names the title executable directly.
 if defined VICTORY_GAME_EXE set "VICTORY_GAME_EXE=%VICTORY_GAME_EXE:"=%"
 if defined VICTORY_GAME_EXE for %%F in ("%VICTORY_GAME_EXE%") do set "VICTORY_GAME_DIR=%%~dpF."
+rem The folder Play-4GB-VRAM.cmd saved, if it asked for one.
+if not defined VICTORY_GAME_DIR if exist "%~dp0.victory-game-dir.txt" set /p "VICTORY_GAME_DIR="<"%~dp0.victory-game-dir.txt"
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
 if not defined VICTORY_GAME_EXE set "VICTORY_GAME_EXE=%VICTORY_GAME_DIR%\game_scarlett_master.exe"
 if not exist "%VICTORY_GAME_EXE%" (
-  echo Set VICTORY_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
+  echo [ERROR] game_scarlett_master.exe was not found: "%VICTORY_GAME_EXE%" 1>&2
+  echo Pick your dump's game_scarlett_master.exe in the launcher, or set VICTORY_GAME_DIR. 1>&2
+  pause
   exit /b 2
 )
+rem The emulator: an upstream build's name, then this folder's (the release
+rem zip puts victory.exe beside this script), then a local build.
 set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
 if defined VICTORY_RUNNER set "runner=%VICTORY_RUNNER:"=%"
+if not exist "%runner%" set "runner=%~dp0victory.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" (
-  echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
+  echo [ERROR] victory.exe was not found beside this script nor in target\release. 1>&2
+  echo Extract the whole Windows release zip, or run cargo build --release --locked -p victory. 1>&2
+  pause
   exit /b 2
 )
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
