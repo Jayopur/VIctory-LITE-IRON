@@ -5603,7 +5603,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // 1.66 GB; after ImTaneax/VIctory-RTX3050-4gb, GPL-3.0-or-later, which
     // halved the duplicated bytes, 320 to 160 MB). Under the write lock, so
     // the name and the window go in together.
+    // Not for an ask without a length (a root view reads from its address to
+    // the copy's end, whatever window holds it): a window that held the first
+    // bytes but ended sooner than the one the ask would make lost a character's
+    // body and eyes in a test run.
     if window_reuse()
+        && !unsized_ask
         && let Some(shadow) = map
             .range(..=(address, u64::MAX))
             .rev()
@@ -5715,6 +5720,14 @@ pub(crate) fn pin_hot() {
     if cap == 0 {
         return;
     }
+    // Every 5 s, not every sweep: ranked each second, the top churned (12,000
+    // locks and as many unlocks in a run), and each lock walks page tables.
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = crate::host::now_ms();
+    if now_ms < LAST_MS.load(Ordering::Relaxed) + 5000 {
+        return;
+    }
+    LAST_MS.store(now_ms, Ordering::Relaxed);
     // id -> refreshed bytes at the last pass; ranges locked now.
     static STATE: Mutex<(BTreeMap<u64, u64>, Vec<(usize, usize)>)> = Mutex::new((BTreeMap::new(), Vec::new()));
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
