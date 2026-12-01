@@ -29,6 +29,7 @@ mod heat;
 mod heap;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+mod framegen;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;

@@ -9436,6 +9436,9 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     /// The numbers panel (F3), available in every build.
     panel: panel::Panel,
+    /// Native Frame Gen Engine frame generation (`VICTORY_FRAME_GEN=1`), once made.
+    framegen: Option<crate::framegen::FrameGen>,
+    framegen_failed: bool,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9811,6 +9814,10 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // A real frame held back behind a made one goes first.
+        if let Some(fg) = p.framegen.as_mut() {
+            fg.show_real(self, &self.queue, &p.swap_chain, p.format, (p.width, p.height), true);
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -9892,7 +9899,41 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
-            let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
+            // Native Frame Gen Engine: a made frame now, the real one later.
+            let made = if crate::framegen::on() && !read_now {
+                if p.framegen.is_none() && !p.framegen_failed {
+                    match crate::framegen::FrameGen::new(self) {
+                        Ok(fg) => p.framegen = Some(fg),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "frame generation not available: presenting as before");
+                            p.framegen_failed = true;
+                        }
+                    }
+                }
+                let format = p.format;
+                p.framegen.as_mut().and_then(|fg| {
+                    if let Some((over, _)) = overlay {
+                        copy.keep(over);
+                    }
+                    list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    let shown = fg.record(
+                        self,
+                        list,
+                        (texture, state),
+                        overlay.map(|(o, s)| (o, D3D12_RESOURCE_STATES(s as i32))),
+                        &back,
+                        format,
+                        (width, height),
+                    );
+                    if shown.is_none() {
+                        list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+                    }
+                    shown
+                })
+            } else {
+                None
+            };
+            let composed = made.is_some() || if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
@@ -10043,6 +10084,14 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if made == Some(crate::framegen::Shown::Made)
+                && let Some(fg) = p.framegen.as_mut()
+            {
+                fg.hold_real();
+                if let Some(due) = fg.due {
+                    pace_real(due);
+                }
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
@@ -10099,9 +10148,48 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                framegen: None,
+                framegen_failed: false,
             })
         }
     }
+}
+
+/// When the real frame held back behind a made one is due
+/// (`crate::framegen`), for the pacing thread.
+static PACE: (Mutex<Option<std::time::Instant>>, std::sync::Condvar) = (Mutex::new(None), std::sync::Condvar::new());
+
+/// Shows the held-back real frame at `due`, on the pacing thread.
+fn pace_real(due: std::time::Instant) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("victory-frame-pacer".into()).spawn(|| loop {
+            let mut due = PACE.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match *due {
+                    None => due = PACE.1.wait(due).unwrap_or_else(|e| e.into_inner()),
+                    Some(at) => {
+                        let now = std::time::Instant::now();
+                        if now >= at {
+                            break;
+                        }
+                        due = PACE.1.wait_timeout(due, at - now).unwrap_or_else(|e| e.into_inner()).0;
+                    }
+                }
+            }
+            *due = None;
+            drop(due);
+            let Some(host) = host() else { continue };
+            let mut presenter = host.presenter.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = presenter.as_mut()
+                && let Some(fg) = p.framegen.as_mut()
+            {
+                fg.show_real(host, &host.queue, &p.swap_chain, p.format, (p.width, p.height), false);
+            }
+        });
+    });
+    *PACE.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(due);
+    PACE.1.notify_one();
 }
 
 /// A visible top-level window of this process: the one the title made, if

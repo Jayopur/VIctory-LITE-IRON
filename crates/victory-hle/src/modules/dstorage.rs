@@ -1676,7 +1676,18 @@ fn into_destination(
 }
 
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
+/// None of the pages moves to another section meanwhile (`VICTORY_GATHER`).
 fn into_pages(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let _held = super::xmem::Streaming::begin(pages);
+    into_pages_held(pages, offset, len, fill)
+}
+
+fn into_pages_held(
     pages: &[usize],
     offset: usize,
     len: usize,

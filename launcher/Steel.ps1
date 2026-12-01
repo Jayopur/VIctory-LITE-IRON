@@ -1,4 +1,4 @@
-<#
+﻿<#
   VIctory LITE Steel: the launcher, redone. Same settings file and the same
   launch scripts as Launcher.ps1 (its functions are loaded with -CoreOnly);
   a new window: Play, Tuning (the measured switches, explained), Benchmarks
@@ -233,25 +233,25 @@ $checkRefresh.Location = New-Object System.Drawing.Point(16, 146)
 # default); every other override is left as it is.
 $TierKeys = @('VICTORY_TEXTURE_MAX_DIM', 'VICTORY_TEXTURE_MAX_DIM_AUX', 'VICTORY_VRAM_BUDGET_MB', 'VICTORY_RENDER_SCALE',
   'VICTORY_DISPLAY_MODE', 'VICTORY_PIN_MB', 'VICTORY_WIDE_THREADS', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_TEXTURE_STAGE_MB',
-  'VICTORY_TEXTURE_AWAY_MS', 'VICTORY_WINDOW_REUSE', 'VICTORY_CARD_STEPS')
+  'VICTORY_TEXTURE_AWAY_MS', 'VICTORY_WINDOW_REUSE', 'VICTORY_CARD_STEPS', 'VICTORY_GATHER')
 $Tiers = [ordered]@{
   'LOW' = @{
     What = '4 GB graphics card or less, 16 GB RAM or less (laptops, older desktops). Measured on an RTX 3050 Ti laptop: ~7.5 FPS.'
     Profile = '4 GB VRAM / 16 GB RAM (Play-4GB-VRAM.cmd)'; Console = 'series-s'
     Set = @{ VICTORY_TEXTURE_MAX_DIM = '256'; VICTORY_TEXTURE_MAX_DIM_AUX = '128'; VICTORY_VRAM_BUDGET_MB = '3000'; VICTORY_RENDER_SCALE = '0.6'
       VICTORY_DISPLAY_MODE = '1600x900'; VICTORY_PIN_MB = '384'; VICTORY_WIDE_THREADS = '12'; VICTORY_TEXTURE_ROOM_PERCENT = '85'
-      VICTORY_TEXTURE_STAGE_MB = '128'; VICTORY_TEXTURE_AWAY_MS = '8000'; VICTORY_WINDOW_REUSE = '1'; VICTORY_CARD_STEPS = '2' }
+      VICTORY_TEXTURE_STAGE_MB = '128'; VICTORY_TEXTURE_AWAY_MS = '8000'; VICTORY_WINDOW_REUSE = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_GATHER = '2' }
   }
   'MID' = @{
     What = '6-8 GB graphics card, 16-32 GB RAM (RTX 3060 Ti / 4060 / RX 6600 class). Series S profile, sharper textures.'
     Profile = '4 GB VRAM / 16 GB RAM (Play-4GB-VRAM.cmd)'; Console = 'series-s'
     Set = @{ VICTORY_TEXTURE_MAX_DIM = '1024'; VICTORY_TEXTURE_MAX_DIM_AUX = '512'; VICTORY_RENDER_SCALE = '0.75'
-      VICTORY_DISPLAY_MODE = '1920x1080'; VICTORY_WINDOW_REUSE = '1'; VICTORY_CARD_STEPS = '2' }
+      VICTORY_DISPLAY_MODE = '1920x1080'; VICTORY_WINDOW_REUSE = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_GATHER = '2' }
   }
   'HIGH' = @{
     What = '10 GB graphics card or more, 32 GB RAM (RTX 3080 / 4070 / 5070 class). Full textures, Series X profile.'
     Profile = 'Upstream high VRAM (Play-VIctory.cmd)'; Console = 'series-x'
-    Set = @{ VICTORY_DISPLAY_MODE = '1920x1080'; VICTORY_CARD_STEPS = '2' }
+    Set = @{ VICTORY_DISPLAY_MODE = '1920x1080'; VICTORY_CARD_STEPS = '2'; VICTORY_GATHER = '2' }
   }
 }
 $SteelFile = Join-Path $DataDir 'steel.json'
@@ -364,6 +364,7 @@ $tuning = $pages['Tuning']
 # name, label, kind (toggle: on/off values; number; text), on value, off value, what it does, what was measured
 $Switches = @(
   @{ N = 'VICTORY_CARD_STEPS'; L = 'Card steps'; K = 'toggle'; On = '2'; Off = '0'; D = 'Reads of memory the GPU is still writing are done on the GPU, behind that work, instead of making the CPU wait.'; M = 'Measured: 6.4 -> 7.6 FPS (best so far)'; MC = 'Good' },
+  @{ N = 'VICTORY_GATHER'; L = 'Gathering (Native Frame Gen Engine)'; K = 'toggle'; On = '2'; Off = ''; D = 'Each stretch of game memory gets one continuous backing; pages move into place as the game maps them, aliased ones too.'; M = 'Measured: 8.3 -> 12.5 FPS (card 99 -> 67 ms a frame)'; MC = 'Good' },  @{ N = 'VICTORY_FRAME_GEN'; L = 'Frame generation (Native Frame Gen Engine)'; K = 'toggle'; On = '1'; Off = ''; D = 'A made frame between every two real ones, the interface laid over unwarped. Adds half a frame of delay; below ~20 real FPS motion is too large to follow cleanly.'; M = 'Experimental: ~2x frames shown, costs ~1 real FPS, wobbles at low FPS'; MC = 'Warn' },
   @{ N = 'VICTORY_ROOT_CBV_GPU'; L = 'GPU-side constants'; K = 'toggle'; On = '1'; Off = ''; D = 'Draw constants the GPU itself wrote are read from the GPU copy, not copied by the CPU (removes the last forced waits).'; M = 'Experimental: being measured'; MC = 'Warn' },
   @{ N = 'VICTORY_WINDOW_REUSE'; L = 'Window reuse'; K = 'toggle'; On = '1'; Off = ''; D = 'The same game memory is not copied twice under two names.'; M = 'Measured: +15% while the PC was paging'; MC = 'Good' },
   @{ N = 'VICTORY_COMPUTE_QUEUE'; L = 'Compute queue (0-3)'; K = 'number'; D = 'Runs the game''s compute work on a second GPU queue. 1 same order, 2 free endings, 3 GPU-side waits.'; M = 'Experimental: no gain until forced waits are gone'; MC = 'Warn' },

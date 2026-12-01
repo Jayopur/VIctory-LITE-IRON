@@ -1252,6 +1252,310 @@ fn arrange(base: usize, pages: &[usize]) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Gathering (`VICTORY_GATHER`: 1 safe, 2 full; on at 2 in the Steel launcher).
+//
+// The title maps its graphics memory one or two 64 KiB pages at a time, from
+// physical pages scattered over a 6 GiB section, so a window of its addresses
+// is dozens of views of scattered pages: the GPU side cannot open it as one
+// heap (`victory_gpu::inplace`) and keeps a copy of it instead. Here each
+// window of addresses (`VICTORY_GATHER_MB`, 64 MiB) gets a section of its
+// own, and a page the title maps there moves into its slot (address within
+// the window = page within the section), so a window the title fills is one
+// run of one section, as the console's own memory is to its GPU.
+//
+// Never moved, in either mode: a page DirectStorage is writing
+// ([`STREAMING`]: the workers register a request's pages before they look
+// them up, and a move holds the same lock until the page is in its new
+// place).
+//
+// Safe (1): only pages shown at no other address, into free slots.
+//
+// Full (2), on top:
+// - a page shown at other addresses too (aliased) moves as well, and those
+//   addresses are mapped again onto its new place: each is unmapped first
+//   (a fault there waits for this mapping call, as for any view `unmap`
+//   cuts), then the bytes are copied, then it is mapped again; the GPU side
+//   is told of each as of any mapping. A page that keeps being pulled
+//   between windows by its aliases stops after [`MOVE_CAP`] moves and stays
+//   where it is (the alias pool: scattered, out of the windows' way).
+// - a slot held by a page shown nowhere (unmapped, still alive) is taken: that
+//   page goes to the spare pool, its bytes with it.
+// Bytes are copied only if a page holds any (committed), and the old copy's
+// RAM is given back to Windows (MEM_RESET, as for freed pages).
+// ---------------------------------------------------------------------------
+
+/// 0 off, 1 safe, 2 full.
+fn gather_mode() -> u8 {
+    static MODE: LazyLock<u8> = LazyLock::new(|| match std::env::var("VICTORY_GATHER").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    });
+    *MODE
+}
+
+fn gather_on() -> bool {
+    gather_mode() > 0
+}
+
+/// The size of a window, in pages: `VICTORY_GATHER_MB` (64), at least 4 MiB.
+/// A buffer crossing a window's edge is two sections, which the GPU side
+/// cannot open as one: the larger, the fewer. Sections are reserved, so an
+/// unused slot costs address space only.
+fn window_pages() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_GATHER_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(64);
+        (mb.clamp(4, 1024) << 20) / PAGE
+    });
+    *PAGES
+}
+
+/// Moves of one page for its aliases before it stays where it is.
+const MOVE_CAP: u8 = 2;
+
+/// The section of each window (by address / window size), and which page
+/// token holds each of its slots (0: none).
+static WINDOWS: LazyLock<Mutex<HashMap<usize, (Arc<Section>, Box<[usize]>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Times each page moved because of its aliases.
+static MOVES: LazyLock<Mutex<HashMap<usize, u8>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The spare pool: pages put out of a slot they held, one after another.
+static SPARE: LazyLock<Mutex<Option<(Arc<Section>, usize)>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Page tokens DirectStorage is writing now, and how many requests are.
+static STREAMING: LazyLock<Mutex<HashMap<usize, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Since the start: pages moved, of them with bytes copied, and left where
+/// they were: shown elsewhere, being streamed into, slot taken, no section;
+/// then aliased pages moved (and their addresses mapped again), pages put
+/// into the spare pool.
+static GATHERED: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+
+/// DirectStorage is looking up and writing these pages: none of them moves
+/// until this is dropped.
+pub(crate) struct Streaming(Vec<usize>);
+
+impl Streaming {
+    pub(crate) fn begin(pages: &[usize]) -> Streaming {
+        if !gather_on() {
+            return Streaming(Vec::new());
+        }
+        let mut s = STREAMING.lock().unwrap_or_else(|e| e.into_inner());
+        for &p in pages {
+            *s.entry(p).or_insert(0) += 1;
+        }
+        Streaming(pages.to_vec())
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut s = STREAMING.lock().unwrap_or_else(|e| e.into_inner());
+        for p in &self.0 {
+            if let Some(n) = s.get_mut(p) {
+                *n -= 1;
+                if *n == 0 {
+                    s.remove(p);
+                }
+            }
+        }
+    }
+}
+
+/// A reserved section of `pages` pages, its pages committed as used.
+fn window_section(pages: usize) -> Option<Arc<Section>> {
+    let size = pages * PAGE;
+    // SAFETY: plain section creation.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    };
+    if handle.is_null() {
+        return None;
+    }
+    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    let section = Arc::new(Section {
+        handle,
+        pages,
+        window: std::sync::OnceLock::new(),
+        committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+    });
+    SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&section));
+    Some(section)
+}
+
+/// The next free page of the spare pool.
+fn spare_slot() -> Option<Slice> {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.as_ref().is_none_or(|(s, next)| *next >= s.pages) {
+        *spare = Some((window_section(window_pages())?, 0));
+    }
+    let (section, next) = spare.as_mut()?;
+    *next += 1;
+    Some(Slice { section: section.clone(), index: *next - 1 })
+}
+
+fn held(slice: &Slice) -> bool {
+    slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64) & 1 != 0
+}
+
+/// Copies one page's bytes from `from` to `to` if it holds any, and gives
+/// the old page's RAM back. A page with none reads as zeros where it lands
+/// too (a slot used before holds an earlier page's bytes). False if either
+/// could not be reached.
+fn move_bytes(from: &Slice, to: &Slice) -> bool {
+    if !held(from) {
+        if held(to) {
+            let Some(b) = to.section.window(to.index, 1) else { return false };
+            // SAFETY: a committed page of a kept view of a section we own,
+            // seen by nobody yet.
+            unsafe { std::ptr::write_bytes(b as *mut u8, 0, PAGE) };
+        }
+        return true;
+    }
+    let (Some(a), Some(b)) = (from.section.window(from.index, 1), to.section.window(to.index, 1)) else {
+        return false;
+    };
+    // SAFETY: one committed page in each of two kept views of sections we
+    // own; the caller made sure nobody sees or writes either meanwhile.
+    unsafe {
+        std::ptr::copy_nonoverlapping(a as *const u8, b as *mut u8, PAGE);
+        VirtualAlloc(a as *const c_void, PAGE, MEM_RESET, PAGE_READWRITE);
+    }
+    GATHERED[1].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Moves the pages the title is about to map at `base` into their window's
+/// section (see above). Called with the views' lock, after the range was
+/// unmapped, before its views are made.
+fn gather(physical: &mut Physical, base: usize, pages: &[usize]) {
+    let full = gather_mode() == 2;
+    let wp = window_pages();
+    // Held to the end: no DirectStorage request starts on a page while it moves.
+    let streaming = STREAMING.lock().unwrap_or_else(|e| e.into_inner());
+    // Aliased pages moved: old place, new place, the other addresses that show it.
+    let mut aliased: Vec<(Slice, Slice, Vec<usize>)> = Vec::new();
+    {
+        let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut moves = MOVES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = page_table_mut();
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        for (k, &token) in pages.iter().enumerate() {
+            if token == 0 || !seen.insert(token) {
+                continue;
+            }
+            let at = base + k * PAGE;
+            let (w, slot) = (at / (wp * PAGE), at / PAGE % wp);
+            let Some(old) = table.pages.get(&token).cloned() else { continue };
+            if streaming.contains_key(&token) {
+                GATHERED[3].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let elsewhere: Vec<usize> = shown.at(&old).into_iter().map(|(a, _)| a).collect();
+            if !elsewhere.is_empty() && (!full || moves.get(&token).copied().unwrap_or(0) >= MOVE_CAP) {
+                GATHERED[2].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if !windows.contains_key(&w) {
+                let Some(section) = window_section(wp) else {
+                    GATHERED[5].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                windows.insert(w, (section, vec![0; wp].into_boxed_slice()));
+            }
+            let Some((section, owners)) = windows.get_mut(&w) else { continue };
+            if Arc::ptr_eq(&old.section, section) && old.index == slot {
+                continue; // there already
+            }
+            let new = Slice { section: section.clone(), index: slot };
+            // The page in the slot now, if any is.
+            let holder = owners[slot];
+            if holder != 0
+                && holder != token
+                && table.pages.get(&holder).is_some_and(|s| Arc::ptr_eq(&s.section, section) && s.index == slot)
+            {
+                // Full: a holder shown nowhere and not being streamed into
+                // goes to the spare pool.
+                let free = full && !streaming.contains_key(&holder) && shown.at(&new).is_empty();
+                let Some(spare) = free.then(spare_slot).flatten() else {
+                    GATHERED[4].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                if !move_bytes(&new, &spare) {
+                    GATHERED[5].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                table.pages.insert(holder, spare);
+                owners[slot] = 0;
+                GATHERED[7].fetch_add(1, Ordering::Relaxed);
+            }
+            if elsewhere.is_empty() {
+                if !move_bytes(&old, &new) {
+                    GATHERED[5].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            } else {
+                // Its bytes move once its other addresses are unmapped (below).
+                *moves.entry(token).or_insert(0) += 1;
+                aliased.push((old, new.clone(), elsewhere));
+                GATHERED[6].fetch_add(1, Ordering::Relaxed);
+            }
+            owners[slot] = token;
+            table.pages.insert(token, new);
+            GATHERED[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // The aliases: off the old page, its bytes over, onto the new one.
+    for (old, new, addresses) in aliased {
+        for &a in &addresses {
+            unmap(physical, a, PAGE);
+        }
+        if !move_bytes(&old, &new) {
+            tracing::warn!(pages = addresses.len(), "gathering: an aliased page's bytes could not be moved");
+        }
+        for &a in &addresses {
+            if !map(physical, a, PAGE, new.clone()) {
+                tracing::warn!(address = format_args!("{a:#x}"), "gathering: an alias could not be mapped again");
+            }
+        }
+    }
+    drop(streaming);
+    gather_line();
+}
+
+/// Every 10 s while gathering: what it did.
+fn gather_line() {
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    let now = START.elapsed().as_millis() as usize;
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 10_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let g: Vec<usize> = GATHERED.iter().map(|g| g.load(Ordering::Relaxed)).collect();
+    let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::warn!(
+        mode = gather_mode(), window_mb = window_pages() * PAGE >> 20,
+        moved = g[0], copied_mb = g[1] * PAGE >> 20, aliased_moved = g[6], spared = g[7],
+        left_aliased = g[2], left_streaming = g[3], left_slot_taken = g[4], left_no_section = g[5], windows,
+        "gathering (VICTORY_GATHER): pages moved into their window's section since the start"
+    );
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1285,6 +1589,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     let Some(pages) = pages else {
         return address;
     };
+    if gather_on() {
+        gather(&mut physical, base, &pages);
+    }
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
