@@ -82,8 +82,7 @@ What each part saves, measured on the test laptop:
 | **Upstream shader translator** | The latest VIctory shader translator, with the 64-wide wave fold | refused shaders 6 -> 0; fewer dropped draws |
 
 Where it stands on the test laptop: **about 12-13 FPS median** (start of this fork: ~4; steel-v1: ~7.5). The CPU's
-work per frame dropped from ~63 to ~38 ms. The **graphics card** is now the limit (~59 ms a frame of the title's own
-work), so PCs with a stronger card should gain more from these changes. Please send your numbers.
+work per frame dropped from ~63 to ~38 ms. On this laptop the **graphics card** is busy about 95% of the time (~60 ms a frame). Stronger PCs are not measured yet. Please send your numbers.
 
 ## What's new in steel-v3
 
@@ -95,8 +94,7 @@ work), so PCs with a stronger card should gain more from these changes. Please s
 - **Upstream shader translator** (VIctory's `victory-shader`, via VIctory-SandBar).
 - **Heat map finished:** counts how often each piece of title memory is read and written, learns between sessions
   (saved when the game closes, matched by content next time) and can steer what stays in graphics memory
-  (**card fit**). Measured on a 4 GB card it costs ~0.5 FPS and gains nothing, since the card is busy, not short of
-  memory, so it's **off** in the tiers. Turn it on in **Tuning** on a card with spare memory and report back.
+  (**card fit**). In short runs on a 4 GB card it showed no gain, so it's **off** in the tiers. Turn it on in **Tuning** on a card with spare memory and report back.
 - **Measuring:** a render-target map and per-region copy census in the logs, for anyone who wants to dig in.
 
 ## Reporting results
@@ -116,6 +114,7 @@ card, CPU and RAM in an issue.
 | Symptom | Fix |
 |---|---|
 | Only eyes and mouth draw, the rest is missing | Your graphics card lacks mesh shaders, or Windows picked the integrated GPU: set `engine\victory.exe` to High Performance in Windows Graphics Settings, update drivers |
+| Crash at start on **Windows 10** (log says `root signature flags c00`) | Windows 10's own Direct3D is too old. PLAY offers Microsoft's newer file: say Yes. By hand: put `D3D12Core.dll` (x64, from [Microsoft.Direct3D.D3D12 1.614.1](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.614.1)) in `engine\D3D12\` |
 | Crash with `0x8007000E` | Out of memory: let Windows manage the pagefile on an SSD and close other programs |
 | Black screen for minutes on first start | Shaders compiling: wait, or run Tools, Precompile shaders |
 
