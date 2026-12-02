@@ -47,8 +47,11 @@ const CHUNK_TILES: u32 = (CHUNK / TILE as u64) as u32;
 const BACK_CHUNK: usize = 2 << 20;
 /// Of those, kept open at most (each pins its pages).
 const BACK_KEPT: usize = 64;
-/// Lists (and upload buffers) in the air at most.
-const RING: usize = 8;
+/// Lists (and upload buffers) in the air at most: two a submission (the
+/// send ahead, the copy back), ~17 submissions a frame, up to two frames in
+/// the air. With 8 the submitting thread waited for the card at every
+/// fourth submission (8.6% of it, profile prof4).
+const RING: usize = 64;
 
 fn asked_bytes() -> Option<usize> {
     static ASKED: OnceLock<Option<usize>> = OnceLock::new();
@@ -499,7 +502,7 @@ fn take_slot(device: &ID3D12Device, s: &mut State, bytes: usize) -> Option<usize
             fence.SetEventOnCompletion(slot.ran, windows::Win32::Foundation::HANDLE::default()).ok()?;
         }
     }
-    if slot.upload.as_ref().is_none_or(|u| u.2 < bytes) {
+    if bytes > 0 && slot.upload.as_ref().is_none_or(|u| u.2 < bytes) {
         let size = bytes.next_power_of_two().max(4 << 20);
         let mut r: Option<ID3D12Resource> = None;
         let desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..buffer_desc(size as u64) };
