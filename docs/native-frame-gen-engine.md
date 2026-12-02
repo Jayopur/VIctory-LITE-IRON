@@ -86,3 +86,30 @@ in place by the card. What is left:
   graphics work): the CPU's ~30 MB a frame of copying and ~11 ms of "card copies" go away;
 - **Linux** (VIctory-xmem with its RADV patch) maps title memory into the GPU's address space page by
   page, which is what aliasing needs.
+
+## From VIctory-SandBar (GPL-3.0), measured here
+
+SandBar (https://github.com/SandBar-developer/VIctory-SandBar) moved the title's memory to a console-like
+model on an RTX 3080 (+17 % fps there). Ported and measured on the RTX 3050 Ti laptop, 8-minute runs
+alternating A and B (`launcher\auto-bench.ps1 -Seconds 480 -Window 240`):
+
+| | baseline | `VICTORY_COMING_AT_SUBMIT=1` + `VICTORY_SUBMIT_FRAMES=2` + `VICTORY_SUBMIT_DEPTH=128` |
+|---|---|---|
+| fps, last ~74 s in the world | 11.9, 11.9 | 11.4, 11.8 |
+| worst 10 % | 6.7, 7.6 | 7.9, 8.3 |
+
+No gain in the median here (this laptop waits on the card and our submitting thread, not on the title's
+threads, which is what these remove); slightly better lows, and with frame generation the real frames
+arrive evenly (paced on time 98-100 % against 60-80 %). Off in the tiers; worth turning on with
+`VICTORY_FRAME_GEN=1`.
+
+`VICTORY_NO_GUARDS=1` does **not** work in this fork: the game never reached the world (18,316 blocks copied
+again in 10 s, 142 MB a frame). Something here clears the guards' `clean` marks on unguarded blocks; off.
+
+Their card pools need GPU upload heaps: this card offers them (probe `card_offers_gpu_upload_heaps`), but
+the CPU reads that memory at ~1 us a load, so only memory the title never reads back may go there (the
+heat map's write-mostly class). Their pool mirror (reserved card buffers over the 1277 MiB pool, tiles
+from plain card heaps, which may be tile-mapped) is the way around the aliasing that blocks layer 6.
+
+`VICTORY_WIDE_ADAPT=1` (ours: `wide_each` measures before it spreads) measured no difference (11.1 vs
+11.2 fps); off.

@@ -6003,6 +6003,18 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // With `VICTORY_COMING_AT_SUBMIT=1` (ported from VIctory-SandBar,
+        // GPL-3.0), what the heap pass beside the recording finds is waited
+        // for here, ahead of the submission lock, and not at the list's
+        // close, where a recording thread waited for it with the title's
+        // Close call held. Nothing reads a list's refreshes before this
+        // (`joinable` and `will_meet` pass them over), and its descriptors
+        // are only read once it runs.
+        if coming_at_submit() {
+            for list in runs {
+                list.take_coming();
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6814,7 +6826,9 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
+        if !coming_at_submit() {
+            self.take_coming();
+        }
         crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
         crate::cardmeter::end_named(
             &self.list,
@@ -10153,6 +10167,15 @@ impl Host {
             })
         }
     }
+}
+
+/// Whether the heap pass beside a list's recording is waited for at its
+/// submission instead of its close (`VICTORY_COMING_AT_SUBMIT=1`; off by
+/// default). Ported from VIctory-SandBar (GPL-3.0), which measured the
+/// title's wait at list close 12.4 ms -> 0.2 ms a frame on an RTX 3080.
+fn coming_at_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMING_AT_SUBMIT").is_some_and(|v| v == "1"))
 }
 
 /// When the real frame held back behind a made one is due

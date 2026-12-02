@@ -1630,10 +1630,67 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
+/// `VICTORY_NO_GUARDS=1`: see [`guard`]. BROKEN in this fork (2026-12-01): the game never reached the world (18,316 blocks copied again in 10 s, 142 MB a frame); something else clears `clean` on unguarded blocks. Off; not in any tier.
+pub(crate) fn no_guards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NO_GUARDS").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!("VICTORY_NO_GUARDS=1: view memory outside the descriptor heaps is not guarded; its writers' notices say what changed");
+        }
+        on
+    })
+}
+
+/// With [`no_guards`]: blocks first copied unguarded, and blocks a notice made
+/// written again, since the start.
+pub(crate) static UNGUARDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static RENOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With [`no_guards`]: `[at, at + len)` was written (a notice) or shows other
+/// pages now: its blocks, and the blocks of every other view of their pages,
+/// are clean no longer, so the next look copies them. Nothing without the
+/// switch (guarded blocks are opened instead, and unguarded ones are never
+/// clean there).
+fn forget_clean(g: &mut Guards, at: usize, len: usize) {
+    if !no_guards() || len == 0 {
+        return;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    for block in first..last {
+        if g.clean.remove(block) {
+            PUBLISHED.clear(block);
+            RENOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        for other in crate::inplace::pages_of(block * BLOCK) {
+            let other = other / BLOCK;
+            if other != block && g.clean.remove(other) {
+                PUBLISHED.clear(other);
+            }
+        }
+    }
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    // `VICTORY_NO_GUARDS=1` (ported from VIctory-SandBar, GPL-3.0): no view
+    // memory but the shader-visible descriptor heaps is made read-only, so no
+    // title thread waits for the guards' lock, takes a write fault or changes
+    // a protection there: what is written is known only as its writers tell
+    // it (DirectStorage, file reads, remaps, our landings). The console's
+    // rule, measured by SandBar on this title: the CPU does not write the
+    // GPU's view memory outside the heaps. SandBar: guard waits 22 ms ->
+    // 0.1 ms a frame.
+    // Here (unlike SandBar's) a copy's first fill comes from this call, so a
+    // block not seen before is told written once and noted clean, with no
+    // protection; after that only a notice ([`forget_clean`]) makes it
+    // written again.
+    #[cfg(windows)]
+    let unguarded = no_guards() && !crate::descriptor::in_shader_heap(start, end - start);
+    #[cfg(not(windows))]
+    let unguarded = false;
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -1650,6 +1707,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         });
     if !known && !is_view(start, end) {
         return None;
+    }
+    if unguarded {
+        let mut g = guards_timed();
+        let mut written = Vec::new();
+        for block in first..last {
+            if !g.clean.contains(block) && !g.absent.contains(block) {
+                g.clean.insert(block);
+                written.push(block);
+            }
+        }
+        UNGUARDED.fetch_add(written.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        return Some(written);
     }
     install();
     // The holes that an ordinary commit may have filled, with no word of the
@@ -2050,6 +2119,9 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
+    if no_guards() {
+        forget_clean(&mut guards_timed(), at, len);
+    }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
@@ -2069,6 +2141,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     {
         let mut g = guards_timed();
         open(&mut g, at, at.saturating_add(len));
+        forget_clean(&mut g, at, len);
         if len != 0 {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
@@ -2155,7 +2228,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         WRITTEN[1].fetch_add(len as u64, Relaxed);
     } else {
         WRITTEN[3].fetch_add(1, Relaxed);
-        if mode & 4 == 0 {
+        // (With no guards a notice is all there is: never passed over.)
+        if mode & 4 == 0 && !no_guards() {
             return;
         }
     }
@@ -2168,6 +2242,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         if mode & 1 != 0 && guarded != 0 {
             open(&mut g, at, end);
         }
+        forget_clean(&mut g, at, len);
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
@@ -2536,6 +2611,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
+    forget_clean(&mut g, at, len);
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {

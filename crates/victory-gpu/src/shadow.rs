@@ -1641,6 +1641,7 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    let n_jobs = jobs.len();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1657,7 +1658,11 @@ fn wide(jobs: Vec<Job>) {
             }));
         }
     }
-    workers.more.notify_all();
+    // One thread woken per job this thread will not take itself: waking them
+    // all for two jobs sends the rest back to sleep.
+    for _ in 1..n_jobs {
+        workers.more.notify_one();
+    }
     loop {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
@@ -1684,10 +1689,52 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+///
+/// Measured, then spread (`VICTORY_WIDE_ADAPT=1`; off by default: always spread): this
+/// thread starts on the numbers itself and, after [`TASTE_US`], knows what
+/// one costs; it wakes only as many kept threads as the rest is worth
+/// ([`WORTH_US`] of work each), none if this thread will be done sooner than
+/// a woken one would start. A sleeping thread takes 50 us and more to wake,
+/// and most calls (refreshes before each list, ~95 a frame) are a few
+/// microseconds of checks.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
+    let mut threads = (wide_threads() + 1).min(n);
+    adapt_line();
+    if adapt() {
+        let began = std::time::Instant::now();
+        let mut done = 0;
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                ADAPT[0].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            work(i);
+            done += 1;
+            if began.elapsed().as_micros() as u64 >= TASTE_US {
+                break;
+            }
+        }
+        let left = n.saturating_sub(next.load(Ordering::Relaxed));
+        let each_us = began.elapsed().as_secs_f64() * 1e6 / done as f64;
+        let worth = (left as f64 * each_us / WORTH_US as f64) as usize;
+        let helpers = worth.min(wide_threads()).min(left.saturating_sub(1));
+        if helpers == 0 {
+            ADAPT[1].fetch_add(1, Ordering::Relaxed);
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    return;
+                }
+                work(i);
+            }
+        }
+        ADAPT[2].fetch_add(1, Ordering::Relaxed);
+        ADAPT[3].fetch_add(helpers, Ordering::Relaxed);
+        threads = helpers + 1;
+    }
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
@@ -1703,6 +1750,42 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         })
         .collect();
     wide(jobs);
+}
+
+/// [`wide_each`] measures this long on its own thread before it spreads.
+const TASTE_US: u64 = 40;
+/// [`wide_each`] wakes a kept thread for at least this much work.
+const WORTH_US: u64 = 150;
+
+/// `VICTORY_WIDE_ADAPT=1` (off: measured no difference, 11.1 vs 11.2 fps): [`wide_each`] measures before it spreads.
+fn adapt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_ADAPT").is_some_and(|v| v == "1"))
+}
+
+/// [`wide_each`] calls since the start: done within the taste, done on this
+/// thread after it, spread; and kept threads woken by those spread.
+pub(crate) static ADAPT: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
+/// Every 10 s: what [`wide_each`] decided since the last line.
+fn adapt_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 10_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let a: Vec<usize> = ADAPT.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    tracing::warn!(
+        within_taste = a[0],
+        on_this_thread = a[1],
+        spread = a[2],
+        threads_woken = a[3],
+        adapt = adapt(),
+        no_guards_first_copies = crate::watch::UNGUARDED.load(Ordering::Relaxed),
+        no_guards_renoted = crate::watch::RENOTED.load(Ordering::Relaxed),
+        "work spread over threads (wide_each) in the last 10 s: done within the first {TASTE_US} us, done on this thread, spread"
+    );
 }
 
 /// About this many bytes to a piece of work for [`wide`].

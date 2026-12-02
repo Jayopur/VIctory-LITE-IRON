@@ -1632,6 +1632,62 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whether the PC's card offers GPU upload heaps (card memory the CPU
+    /// maps through the resizable BAR: VIctory-SandBar's card pools), and
+    /// one of 64 MiB can be made and written (`VICTORY_CARD_PROBE_MB` set).
+    #[test]
+    fn card_offers_gpu_upload_heaps() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        if std::env::var("VICTORY_CARD_PROBE_MB").is_err() {
+            return;
+        }
+        // SAFETY: device creation and a heap of our own.
+        unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32);
+            eprintln!("OPTIONS16: {} GPUUploadHeapSupported={}", hr(&asked), o16.GPUUploadHeapSupported.as_bool());
+            let mut heap: Option<ID3D12Heap> = None;
+            let made = device.CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: 64 << 20,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                },
+                &mut heap,
+            );
+            eprintln!("64 MiB GPU upload heap: {}", hr(&made));
+            if let Some(heap) = heap {
+                let mut buffer: Option<ID3D12Resource> = None;
+                let placed = device.CreatePlacedResource(&heap, 0, &buffer_desc(64 << 20, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer);
+                eprintln!("buffer in it: {}", hr(&placed));
+                if let Some(buffer) = buffer {
+                    let mut at = std::ptr::null_mut();
+                    let mapped = buffer.Map(0, None, Some(&mut at));
+                    eprintln!("mapped for the CPU: {} at {at:p}", hr(&mapped));
+                    if mapped.is_ok() {
+                        let started = std::time::Instant::now();
+                        std::ptr::write_bytes(at.cast::<u8>(), 0x5a, 64 << 20);
+                        let s = started.elapsed().as_secs_f64();
+                        eprintln!("CPU writes into card memory: {:.1} GB/s", 64.0 / 1024.0 / s);
+                        let started = std::time::Instant::now();
+                        let mut sum = 0u64;
+                        for i in (0..(1usize << 20)).step_by(4096) {
+                            sum = sum.wrapping_add(*at.cast::<u8>().add(i) as u64);
+                        }
+                        eprintln!("CPU reads from card memory: {:.0} ns each ({sum})", started.elapsed().as_nanos() as f64 / 256.0);
+                    }
+                }
+            }
+        }
+    }
+
     /// Direct card reads of aliased and scattered title memory, on the PC's
     /// own card (`VICTORY_CARD_PROBE_MB` set): a reserved buffer whose 64 KiB
     /// tiles are mapped to pages of heaps opened over two sections of ours

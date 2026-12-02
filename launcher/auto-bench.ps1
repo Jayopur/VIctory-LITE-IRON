@@ -76,7 +76,7 @@ while (((Get-Date) - $started).TotalSeconds -lt $Seconds -and -not $shell.HasExi
     if ($game) {
       $out = Join-Path $logDir "auto-$Label-profile.txt"
       try {
-        Start-Process -FilePath (Join-Path $repo 'target\release\victory-profile.exe') -ArgumentList '--pid', $game.ProcessId, '--seconds', '20', '--out', "`"$out`"" `
+        Start-Process -FilePath (Join-Path $repo 'target\release\victory-profile.exe') -ArgumentList '--pid', $game.ProcessId, '--seconds', '20', '--symbols', "`"$(Join-Path $repo 'target\release')`"", '--out', "`"$out`"" `
           -Wait -NoNewWindow -RedirectStandardError (Join-Path $logDir "auto-$Label-profile.err")
       } catch { Write-Output "[auto-bench] profiler failed: $($_.Exception.Message)" }
       Write-Output "[auto-bench] profile: $out"
