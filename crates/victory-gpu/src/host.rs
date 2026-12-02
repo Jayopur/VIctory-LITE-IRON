@@ -1163,7 +1163,8 @@ fn create() -> windows::core::Result<Host> {
             // NVIDIA: the console's float forms that its hardware gives to the bit
             // (`victory_shader::emit::host_float`, `VICTORY_HOST_FLOAT`).
             let nvidia = crate::indirect::vendor(&device) == Some(0x10DE);
-            victory_shader::emit::set_host_nvidia(nvidia);
+            // (The upstream translator took the NVIDIA float forms out.)
+            let _ = nvidia;
             tracing::info!(nvidia, "host float forms for NVIDIA (VICTORY_HOST_FLOAT)");
             tracing::info!(allocator = crate::heap::name(), "the process's allocator (VICTORY_ALLOC)");
         }

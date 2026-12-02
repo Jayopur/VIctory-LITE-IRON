@@ -345,6 +345,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        // (Ray queries only with VICTORY_HW_RT, off; this cache keeps none.)
+        ray_queries: Default::default(),
     })
 }
 

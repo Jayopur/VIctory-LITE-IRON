@@ -419,6 +419,60 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 mod tests {
     use super::*;
 
+    /// `scalars` components as float elements of up to four.
+    fn elements(scalars: u32) -> Vec<SigElement> {
+        (0..scalars.div_ceil(4))
+            .map(|row| SigElement {
+                name: "TEXCOORD".into(),
+                index: row,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(row),
+                col: 0,
+                cols: (scalars - 4 * row).min(4) as u8,
+                usage: 0xF,
+                half: false,
+            })
+            .collect()
+    }
+
+    /// The validator's measure (#4672): four bytes a component whatever its
+    /// type, the maxima in whole 32s. 64 scalars at 128 vertices are the
+    /// limit itself and fit; one more is 512 bytes past it. The title's 71
+    /// oversized programs have 65 to 71 at 128.
+    #[test]
+    fn mesh_output_bytes_at_the_limit() {
+        assert_eq!(mesh_output_bytes(&elements(64), &[], 128, 128), MESH_OUTPUT_LIMIT);
+        assert_eq!(mesh_output_bytes(&elements(65), &[], 128, 128), MESH_OUTPUT_LIMIT + 512);
+        assert_eq!(mesh_output_bytes(&elements(71), &[], 128, 128), 36352);
+        // Primitive outputs count the same way, by the primitive maximum.
+        assert_eq!(mesh_output_bytes(&elements(60), &elements(4), 128, 128), MESH_OUTPUT_LIMIT);
+        assert_eq!(mesh_output_bytes(&elements(60), &elements(5), 128, 128), MESH_OUTPUT_LIMIT + 512);
+        assert_eq!(mesh_output_bytes(&elements(60), &elements(5), 128, 96), MESH_OUTPUT_LIMIT - 128);
+        // A 16-bit element is declared 32-bit and counts as one.
+        let mut halves = elements(64);
+        for e in &mut halves {
+            e.half = true;
+        }
+        assert_eq!(mesh_output_bytes(&halves, &[], 128, 128), MESH_OUTPUT_LIMIT);
+    }
+
+    /// The maxima count in whole 32s, so 97 vertices cost what 128 do and a
+    /// count between two multiples buys nothing; the host's most (256 of
+    /// each) leaves 32 scalars to share.
+    #[test]
+    fn mesh_output_bytes_round_the_maxima_up() {
+        assert_eq!(
+            mesh_output_bytes(&elements(64), &[], 97, 1),
+            mesh_output_bytes(&elements(64), &[], 128, 32)
+        );
+        assert_eq!(mesh_output_bytes(&elements(85), &[], 96, 128), 32640);
+        assert_eq!(mesh_output_bytes(&elements(86), &[], 96, 128), 33024);
+        assert_eq!(mesh_output_bytes(&elements(28), &elements(4), 256, 256), MESH_OUTPUT_LIMIT);
+        assert_eq!(mesh_output_bytes(&[], &[], 256, 256), 0);
+    }
+
     #[test]
     fn packed_vertex_outputs_preserve_name_order_and_declared_interpolation() {
         let integer = SigElement {
@@ -471,6 +525,134 @@ mod tests {
         assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
         assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
             .is_err());
+    }
+
+    #[test]
+    fn mesh_outputs_and_pixel_inputs_read_psv_interpolation() {
+        let integer = SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col: 2,
+            cols: 2,
+            usage: 3,
+            half: false,
+        };
+        let flat_float = SigElement {
+            name: "COLOR".into(),
+            index: 0,
+            comp: 9,
+            col: 0,
+            ..integer.clone()
+        };
+        let smooth_float = SigElement {
+            index: 2,
+            row: Some(1),
+            interp: 2,
+            comp: 9,
+            ..integer.clone()
+        };
+        let prim = SigElement {
+            name: "SV_PrimitiveID".into(),
+            index: 0,
+            kind: 10,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let outputs = [integer, flat_float, smooth_float];
+        let mut recovered_out = super::super::signature(&signature(&outputs, false)).unwrap();
+        let mesh_psv = psv(&Psv {
+            stage: 13,
+            flag: false,
+            inputs: &[],
+            outputs: &outputs,
+            prims: &[prim],
+            mesh: Some((
+                super::super::shader::Mesh {
+                    max_vertices: 3,
+                    max_primitives: 1,
+                    topology: 2,
+                },
+                0,
+            )),
+            geometry: None,
+            bindings: &[],
+            threads: [32, 1, 1],
+            wave_size: None,
+        });
+        recovered_out[1].interp = 2;
+        super::super::vertex_output_interpolation(&mesh_psv, &mut recovered_out).unwrap();
+        assert_eq!(recovered_out.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
+
+        let ps_flat = SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 1,
+            row: Some(0),
+            col: 0,
+            cols: 2,
+            usage: 0,
+            half: false,
+        };
+        let ps_front = SigElement {
+            name: "SV_IsFrontFace".into(),
+            index: 0,
+            kind: 13,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 2,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let ps_pos = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let inputs = [ps_flat, ps_front, ps_pos];
+        let mut recovered_in = super::super::signature(&signature(&inputs, true)).unwrap();
+        for e in &mut recovered_in {
+            e.interp = match e.kind {
+                0 => 2,
+                13 => 1,
+                3 => 5,
+                _ => 0,
+            };
+        }
+        let ps_psv = psv(&Psv {
+            stage: 0,
+            flag: false,
+            inputs: &inputs,
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        super::super::signature_interpolation(&ps_psv, &mut recovered_in, true).unwrap();
+        let mode_of = |kind: u8| recovered_in.iter().find(|e| e.kind == kind).unwrap().interp;
+        assert_eq!((mode_of(0), mode_of(13), mode_of(3)), (1, 1, 5));
     }
 
     #[test]
