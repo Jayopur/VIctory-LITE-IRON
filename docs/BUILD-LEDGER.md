@@ -148,6 +148,15 @@ Which unfinished part each finished part depends on. Done when: a tester's PC co
 | 5. New speed | #4, #5, #10-13, #15, #17, #23, #27, #28, #32-35, #8, #14 | none |
 | 6. Picture | #25 dropped draws, #26 shader check, #37 lighting | none |
 
+## Recovered from the whole chat (2026-12-02): agreed plans that were not finished or not listed
+
+- **The "crushes the goal" plan (2026-12-02 11:37, user said Yes).** 1 write hooks for every region: only the descriptor heap is built (#9 is the rest). 2 prepare ahead (#10), 3 parallel preparation (#11), 4 fewer driver calls and replay (#12, #13), 5 room on the card (#5, #3, #6): none built. Its estimates (17-18 FPS after 1-4, 20-24 after 5) are guesses, and 5 assumed memory room is what the card lacks.
+- **The "SSD" plan (2026-12-01 16:02, the user's own):** map the resource manager fully, translate all textures and shaders ahead, compress losslessly, load from the SSD to the card, prepare scenes ahead (#34, #27, #20).
+- 44. **Skip compute whose inputs did not change** (2026-12-01 02:14, user liked it; was not in this list). Fingerprint a pass's inputs; same as last frame: keep its output. Cuts card work itself.
+- 45. **Slow passes run every 2nd-4th frame** (plan-30fps S7; was not listed). Cuts card work itself.
+- 46. **DLSS upscaling in place of the game's** (plan-30fps S8; was not listed; user must supply the SDK files).
+- 47. **The game's own quality settings, found by reverse engineering** (plan-30fps S10; user asked 2026-11-30 20:58; was not listed).
+- 48. Memory market that prices every MB on the card (2026-12-01 02:14; part of #36).
 **Order set by the user 2026-12-02: stage 4, then 5, then 6, then other PCs (stages 1-3 as testers answer). Goal: 30 real FPS, without made frames, on the test laptop.** Needs at most 33 ms a frame on the card (~60 now) and on the submitting thread (~38-49 now); whether that is reachable is not known. First: the card's floor at 40% and 20% scale (floor-40, floor-20).
 
 **Scoring corrected 2026-12-02 (stage 2).** The old "~45 s in the world" was 45 log lines, one about every 5 s, and that window began in the opening scenes. New score: last 90 s by time (`STEADY`). Rescored: normal runs (fit-a1/a2/a3, wide-1, cq0-b, room-off) 12.9-13.2; heat + card fit (c1/c2/c3) 13.3/12.8/13.1 = no difference (the earlier "costs ~0.5 FPS" was wrong); heat only 12.6 (one run); compute queue 13.0/12.8 = no difference; less graphics memory (room-a/b) 12.2/12.0 = about 0.9 slower, so the cap or the smaller mirror costs speed. hooks-a/b are 13.1/13.4. Same place and same length only; a run from a save (#30) is still wanted.
