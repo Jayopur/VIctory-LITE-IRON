@@ -26,6 +26,9 @@ pub mod console;
 mod copystat;
 mod cardmeter;
 pub mod census;
+// Descriptor heap hooks (from VIctory-SandBar, GPL-3.0).
+#[cfg(windows)]
+pub mod heap_hooks;
 mod mirror;
 mod rtcensus;
 mod heat;

@@ -41,6 +41,9 @@ mod thunks;
 mod tls;
 #[cfg(windows)]
 pub mod write_sites;
+// Descriptor heap hooks' sites (from VIctory-SandBar, GPL-3.0).
+pub mod descriptor_sites;
+pub mod heap_sites;
 #[cfg(windows)]
 mod windows;
 

@@ -175,3 +175,15 @@ through the list's own state tracking and calibrated against the pictures' motio
 axis, `framegen::calibrate`), it fit 0.05-0.11 with the scale changing sign: not motion vectors. The hunt
 is off (`VICTORY_FRAME_GEN_GMV=1` turns it on); the title's motion is likely made in a compute pass, which
 a census of unordered-access targets would find next.
+
+## Descriptor heap hooks (`VICTORY_HEAP_HOOKS=1`, on in every tier)
+
+Ported from VIctory-SandBar (GPL-3.0): `victory_loader::heap_sites` patches every store of the title's into
+its shader-visible view heap (sites checked by BLAKE3 against the build they were made for: all or none),
+and `crate::heap_hooks` hooks its `memcpy`/`memmove`/`memset` and our own record writes; each notes the
+32-byte slots it wrote, and the heaps' sync (`descriptor::sync_heaps`) reads those slots and no others.
+The heap stays guarded; a write no hook took is traced.
+
+RTX 3050 Ti laptop, 8-minute runs (with mirror, pipelining, arena upload): the heap's refreshes 116-130 ->
+72 MB/s; preparing 45-50 -> 35-38 ms; copied 23 -> 17-19 MB a frame; the submitting thread (overlay SUB)
+~67-70 -> ~49 ms; 13.0 fps, slowest tenth 8.5 (the best yet). The card (~60 ms) is now the limit.

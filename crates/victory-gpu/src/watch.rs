@@ -313,6 +313,8 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    #[cfg(windows)]
+    crate::heap_hooks::tell_watch();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -539,6 +541,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {
+    #[cfg(windows)]
+    crate::heap_hooks::tell_watch();
     let _all = Asking::hold_all();
     let mut ahead = {
         let mut j = journal_mut();
@@ -1179,6 +1183,9 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
 fn published(start: usize, end: usize) -> bool {
+    // (Blocks written through our view by the heap hooks are told first.)
+    #[cfg(windows)]
+    crate::heap_hooks::tell_watch();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (In this order: who puts something in beside a guard sets the one bit,
     // then clears the other, which an asking that is publishing the block may
@@ -2679,6 +2686,13 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // Descriptor heap hooks: the hooked view heap is written through its
+        // hooks only; a write that faults on its guard is one they miss, and
+        // is traced (`crate::heap_hooks`).
+        #[cfg(windows)]
+        if PROTECTED.any(block, block + 1) {
+            crate::heap_hooks::guard_fault(at, r.ExceptionAddress as usize, context);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -4496,4 +4510,47 @@ pub fn title_memory_reserved(at: usize, len: usize) {
         }
     }
     crate::census::title_memory_reserved(at, len);
+}
+
+// Descriptor heap hooks (`crate::heap_hooks`, from VIctory-SandBar, GPL-3.0):
+// writes through our own view of a guarded block's page, told here.
+
+fn views_of_block(at: usize, pages_of: impl FnOnce(usize) -> Vec<usize>) -> Vec<usize> {
+    let page = at / BLOCK * BLOCK;
+    let mut views = pages_of(page);
+    if views.is_empty() {
+        views.push(page);
+    }
+    views
+}
+
+/// The 64 KiB block of title memory at `at` was written through our own view
+/// of its page, with no fault: told as written at every address the title
+/// shows the page at, as [`put_beside`] tells it (the guard stays).
+pub(crate) fn written_beside(at: usize) {
+    let views = views_of_block(at, crate::inplace::pages_of);
+    for &view in &views {
+        BESIDE.set(view / BLOCK);
+    }
+    for view in views {
+        PUBLISHED.clear(view / BLOCK);
+    }
+}
+
+/// The 4 KiB `parts` (a bit each) of the 64 KiB block at `at` were written
+/// through our own view of its page: noted in the journal at every address
+/// the title shows the page at (a copy over it takes those parts).
+pub(crate) fn written_beside_parts(at: usize, parts: u16) {
+    let views = views_of_block(at, crate::inplace::pages_of);
+    let mut j = journal_mut();
+    let now = next_asking();
+    for &view in &views {
+        j.note(view / BLOCK, parts, now);
+    }
+}
+
+/// The blocks of `[first, last)` neither guarded nor known to be unmapped.
+pub(crate) fn unguarded(first: usize, last: usize) -> Vec<usize> {
+    let g = guards();
+    (first..last).filter(|&block| !g.protected.contains(block) && !g.absent.contains(block)).collect()
 }
