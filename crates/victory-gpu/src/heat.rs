@@ -316,12 +316,39 @@ pub(crate) fn keeps_off_card(address: u64, len: u64) -> bool {
     placing() && matches!(class_of(address, len), Some((_, _, Class::WriteMostly | Class::Cold)))
 }
 
+/// `VICTORY_HEAT_WINDOWS_MB=<n>` (with placement on; 0, the default: none):
+/// card memory set aside for windows of title memory the map says are
+/// read-mostly, whatever the budget's use: on a 4 GB card the budget is
+/// always full, and a placement that waits for room never moved a copy (run
+/// why-1: 943 MB of read-mostly pages in the PC's memory, 0 MB of room).
+pub(crate) fn windows_aside() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        if !placing() {
+            return 0;
+        }
+        std::env::var("VICTORY_HEAT_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    })
+}
+
+/// Whether a new window of `[address, address + len)` may take memory set
+/// aside ([`windows_aside`]): with none set aside, as ever.
+pub(crate) fn window_may(address: u64, len: u64) -> bool {
+    windows_aside() == 0 || matches!(class_of(address, len), Some((_, _, Class::ReadMostly)))
+}
+
 /// The most a pass moves (MB), and the share of the card's budget it may fill.
 const MOVE_MB: u64 = 96;
 const ROOM_PERCENT: u64 = 90;
 
 /// Since the start: copies and bytes moved to the card, made room for.
 static MOVED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Copies moved to the card lately, by start, with when (ms): neither moved
+/// again nor moved off for [`SETTLE_MS`], so that the same data does not go
+/// back and forth (runs aside-a/b: 2.3 GB through 384 MB, 13.4 -> 11.5 FPS).
+static SETTLING: std::sync::LazyLock<Mutex<HashMap<u64, u64>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const SETTLE_MS: u64 = 300_000;
 
 /// One pass of placement by heat ([`placing`]).
 fn promote() {
@@ -347,6 +374,12 @@ fn promote() {
         if let Some((r, _, class)) = class_of(start, len) {
             known.push((start, len, r, class, card || mapped));
         }
+    }
+    let now = crate::host::now_ms();
+    {
+        let mut settling = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+        settling.retain(|_, at| now < *at + SETTLE_MS);
+        known.retain(|k| !settling.contains_key(&k.0));
     }
     // Hottest read-mostly copies in the PC's memory first.
     let mut up: Vec<&(u64, u64, f32, Class, bool)> = known.iter().filter(|k| k.3 == Class::ReadMostly && !k.4).collect();
@@ -393,6 +426,10 @@ fn promote() {
         .map(|k| (k.0, k.1))
         .collect();
     if !ranges.is_empty() {
+        {
+            let mut settling = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+            settling.extend(ranges.iter().map(|r| (r.0, now)));
+        }
         let bytes = crate::shadow::heat_retire(&ranges, false);
         MOVED[0].fetch_add(ranges.len() as u64, Relaxed);
         MOVED[1].fetch_add(bytes, Relaxed);
@@ -430,6 +467,56 @@ fn by_place() -> [[u64; 2]; 4] {
     out
 }
 
+/// Why placement can or cannot move a copy, by page (`VICTORY_HEAT_WHY=1`):
+/// [read-mostly, write-mostly, mixed, cold or unknown] MB of live copies'
+/// pages, for copies on the card shaders write, on the card and not written
+/// by shaders, in RAM shaders write, in RAM not written by shaders. Whole
+/// copies are classed by their hottest page elsewhere; here each page counts
+/// for itself.
+fn why() {
+    if !std::env::var_os("VICTORY_HEAT_WHY").is_some_and(|v| v == "1") {
+        return;
+    }
+    let f = frame();
+    let live: Vec<std::sync::Arc<crate::shadow::Shadow>> = {
+        let copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        copies.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let (mut mb, mut copies) = ([[0u64; 4]; 4], [0u64; 4]);
+    for s in &live {
+        let (start, len, _w, card, _wc, mapped, inplace) = s.usage_kind();
+        if inplace || len == 0 {
+            continue;
+        }
+        let side = usize::from(!(card || mapped)) * 2 + usize::from(!s.written());
+        copies[side] += 1;
+        for page in start / PAGE..=(start + len - 1) / PAGE {
+            let part = (start + len).min((page + 1) * PAGE) - start.max(page * PAGE);
+            let class = shard(page).lock().unwrap_or_else(|e| e.into_inner()).get(&page).map_or(3, |e| {
+                let (r, w) = e.decayed(f);
+                match classify(r, w) {
+                    Class::ReadMostly => 0,
+                    Class::WriteMostly => 1,
+                    Class::Mixed => 2,
+                    Class::Cold => 3,
+                }
+            });
+            mb[side][class] += part;
+        }
+    }
+    let m = mb.map(|s| s.map(|b| b >> 20));
+    let (buffers, windows) = crate::shadow::card_headroom();
+    tracing::warn!(
+        card_shader_written = ?m[0],
+        card_plain = ?m[1],
+        ram_shader_written = ?m[2],
+        ram_plain = ?m[3],
+        copies = ?copies,
+        room_for_buffers_mb = buffers >> 20,
+        room_for_windows_mb = windows >> 20,
+        "heat map, by page: MB of [read-mostly, write-mostly, mixed, cold] (VICTORY_HEAT_WHY)"
+    );
+}
 /// The summary, every 10 s: pages and MB by class, and pages let go (cold
 /// for long: dropped from the table so it does not grow without end).
 pub(crate) fn line() {
@@ -465,6 +552,7 @@ pub(crate) fn line() {
     if fitting() {
         card_fit();
     }
+    why();
     let place = by_place();
     let m = |b: u64| b >> 20;
     tracing::warn!(

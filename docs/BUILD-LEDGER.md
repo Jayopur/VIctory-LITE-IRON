@@ -181,6 +181,8 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 
 **Resolution floor (2026-12-02):** scale 0.6 = 13.0 FPS, card ~62 ms (room-off); 0.4 = 14.9 FPS, ~51 ms (one run; also ~300 MB less graphics memory). 0.2 ended before the world, not scored, cause not known. A straight line through the two points leaves ~42 ms at zero pixels: rough, but resolution alone does not look like 33 ms.
 
+**Placement (#49), 2026-12-02.** By page (why-1): read-mostly 943 MB in RAM; on the card ~438 MB cold, of it 327 MB in copies shaders write; write-mostly ~8 MB (so the table's "opposite" row above was wrong). Placement had 0 MB of room. With 384 MB set aside (`VICTORY_HEAT_WINDOWS_MB`): 11.7 (with 256 MB of card buffers) and 11.4 FPS against 13.4; ~2.3 GB moved, so data went back and forth. Off. Next: copies settle 5 minutes after a move (settle-128, settle-0, settle-128b).
+
 Waiting on testers (steel-v3 zip of 2026-12-02 18:08 UTC, SAFE button): does SAFE reach the menu and the world on the Windows 10 PC (#42) and on the Radeon 8060S Linux PC (#43)? Whole logs asked for. Stage 2 goes on meanwhile.
 
 Built 2026-12-02: SAFE tier; shared-RAM chips detected (`VICTORY_UNIFIED`: no pool mirror or card copies for title buffers); start report in the log. All five settings started for 100 s on the laptop. Not confirmed on a shared-RAM chip or Windows 10.

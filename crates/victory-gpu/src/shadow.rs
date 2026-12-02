@@ -494,9 +494,10 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// alone; what moves is what shaders read.
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
+    (*MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
-    })
+    }))
+    .max(crate::heat::windows_aside())
 }
 
 /// The share of the card's budget, in percent, under which windows still get
@@ -596,7 +597,8 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    if let Some([budget, used, ..]) = host.video_memory()
+    if crate::heat::windows_aside() == 0
+        && let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * window_room_percent()
     {
         return None;
@@ -5283,7 +5285,8 @@ pub(crate) fn card_headroom() -> (u64, u64) {
     };
     let buffers = if cards() { card_limits().1.saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed)) } else { 0 };
     let windows = window_card_most().saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed));
-    (room.min(buffers), room.min(windows))
+    let windows = if crate::heat::windows_aside() > 0 { windows } else { room.min(windows) };
+    (room.min(buffers), windows)
 }
 
 /// Placement by heat (`crate::heat::promote`): the copies of `[start, start
@@ -5827,7 +5830,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match (!crate::heat::keeps_off_card(start, len)).then(|| window_card_for(len)).flatten() {
+    let (buffer, card) = match (!crate::heat::keeps_off_card(start, len) && crate::heat::window_may(start, len)).then(|| window_card_for(len)).flatten() {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {

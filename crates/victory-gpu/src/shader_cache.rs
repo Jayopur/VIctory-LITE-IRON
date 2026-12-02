@@ -356,6 +356,7 @@ mod tests {
 
     fn shader() -> HostShader {
         HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {
