@@ -183,6 +183,8 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 
 **Placement (#49), 2026-12-02.** By page (why-1): read-mostly 943 MB in RAM; on the card ~438 MB cold, of it 327 MB in copies shaders write; write-mostly ~8 MB (so the table's "opposite" row above was wrong). Placement had 0 MB of room. With 384 MB set aside (`VICTORY_HEAT_WINDOWS_MB`): 11.7 (with 256 MB of card buffers) and 11.4 FPS against 13.4; ~2.3 GB moved, so data went back and forth. Off. Next: copies settle 5 minutes after a move (settle-128, settle-0, settle-128b).
 
+**Card buffers matter (2026-12-02).** `VICTORY_CARD_BUFFERS_MB=256` alone (settle-0; 512 is the default): 11.5 FPS, card ~74 ms, against 13.4 and ~59. Adding 128 MB set aside with settling: 11.6, 11.6 (settling stopped the churn, 2.3 GB -> 0.46 GB, no gain). So the copies the heat map called cold are not: it does not see what shaders write or read there well. Next: more card buffers (buf-768, buf-1024).
+
 Waiting on testers (steel-v3 zip of 2026-12-02 18:08 UTC, SAFE button): does SAFE reach the menu and the world on the Windows 10 PC (#42) and on the Radeon 8060S Linux PC (#43)? Whole logs asked for. Stage 2 goes on meanwhile.
 
 Built 2026-12-02: SAFE tier; shared-RAM chips detected (`VICTORY_UNIFIED`: no pool mirror or card copies for title buffers); start report in the log. All five settings started for 100 s on the laptop. Not confirmed on a shared-RAM chip or Windows 10.
