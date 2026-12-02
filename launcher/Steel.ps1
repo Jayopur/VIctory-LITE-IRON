@@ -8,7 +8,27 @@
   -Snapshot <file.png> renders the window to a PNG and closes it (for testing).
   -Page <Play|Tuning|Benchmarks|Tools> opens on that page.
 #>
-param([string]$Snapshot, [string]$Page = 'Play')
+param([string]$Snapshot, [string]$Page = 'Play', [switch]$Check)
+
+# Steel.cmd starts this with its console hidden: an error before the window
+# shows would leave nothing on screen (a tester's steel-v2 "did not open").
+# Any error that stops the script is written to steel-errors.log and shown
+# in a message box. (-Check: everything but showing the window, for tests.)
+trap {
+  $msg = $_.Exception.Message
+  $where = $_.InvocationInfo.PositionMessage
+  try {
+    $dir = Join-Path $env:LOCALAPPDATA 'VIctory'
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    Add-Content -LiteralPath (Join-Path $dir 'steel-errors.log') -Value ("{0}  start: {1}`r`n{2}" -f (Get-Date -Format o), $_.Exception.ToString(), $where)
+  } catch {}
+  if ($Check) { Write-Output "CHECK FAILED: $msg`r`n$where"; exit 1 }
+  try {
+    Add-Type -AssemblyName System.Windows.Forms
+    [void][System.Windows.Forms.MessageBox]::Show("The VIctory LITE Steel launcher could not start:`r`n`r`n$msg`r`n`r`nDetails are in %LOCALAPPDATA%\VIctory\steel-errors.log. Please post that file with your report.", 'VIctory LITE Steel', 'OK', 'Error')
+  } catch {}
+  exit 1
+}
 
 . (Join-Path $PSScriptRoot 'Launcher.ps1') -CoreOnly
 Set-StrictMode -Version 2
@@ -22,7 +42,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException)
 [System.Windows.Forms.Application]::add_ThreadException({
   param($sender, $e)
-  $log = Join-Path $env:LOCALAPPDATA 'VIctorysteel-errors.log'
+  $log = Join-Path $env:LOCALAPPDATA 'VIctory\steel-errors.log'
   Add-Content -LiteralPath $log -Value ("{0}  {1}" -f (Get-Date -Format o), $e.Exception.ToString())
   if (Get-Variable status -Scope Script -ErrorAction SilentlyContinue) { $script:status.Text = "Error: $($e.Exception.Message)" }
 })
@@ -288,15 +308,30 @@ function Get-Hardware {
     $q = & nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null
     if ($q) { $vram = [math]::Round(([int](@($q)[0].Trim())) / 1024, 1) }
   } catch {}
+  # Without nvidia-smi (AMD, Intel, some NVIDIA installs): the adapters'
+  # registry entries. Not every subkey has the value (one is "Properties"),
+  # and reading a missing one under strict mode stopped the whole launcher
+  # before its window showed: steel-v2 "did not open" on such PCs.
   if (-not $vram) {
-    $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
-    Get-ChildItem $key -ErrorAction SilentlyContinue | ForEach-Object {
-      $v = (Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
-      if ($v) { $vram = [math]::Max($vram, [math]::Round([double]$v / 1GB, 1)) }
-    }
+    try {
+      $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+      foreach ($sub in @(Get-ChildItem $key -ErrorAction SilentlyContinue)) {
+        $props = Get-ItemProperty -LiteralPath $sub.PSPath -ErrorAction SilentlyContinue
+        if ($props -and $props.PSObject.Properties['HardwareInformation.qwMemorySize']) {
+          $v = $props.PSObject.Properties['HardwareInformation.qwMemorySize'].Value
+          if ($v -is [array]) { $v = [BitConverter]::ToUInt64([byte[]]$v, 0) }
+          if ($v) { $vram = [math]::Max($vram, [math]::Round([double]$v / 1GB, 1)) }
+        }
+      }
+    } catch {}
   }
-  $gpu = (Get-CimInstance Win32_VideoController | Sort-Object AdapterRAM -Descending | Select-Object -First 1).Name
-  $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+  $gpu = 'graphics card not detected'
+  try {
+    $c = Get-CimInstance Win32_VideoController -ErrorAction Stop | Sort-Object AdapterRAM -Descending | Select-Object -First 1
+    if ($c -and $c.Name) { $gpu = [string]$c.Name }
+  } catch {}
+  $ram = 16
+  try { $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB) } catch {}
   return @{ Vram = $vram; Ram = $ram; Gpu = $gpu }
 }
 function Get-SuggestedTier($hw) {
@@ -373,9 +408,11 @@ function Update-Check {
       }
     }
   } catch { $lines += 'GPU: nvidia-smi not available.' }
-  $os = Get-CimInstance Win32_OperatingSystem
-  $free = [math]::Round($os.FreePhysicalMemory / 1MB, 1); $total = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
-  $lines += "RAM: $free of $total GB free"
+  try {
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+    $free = [math]::Round($os.FreePhysicalMemory / 1MB, 1); $total = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
+    $lines += "RAM: $free of $total GB free"
+  } catch { $lines += 'RAM: not readable on this PC.' }
   $heavy = @('chrome', 'msedge', 'Discord', 'qbittorrent', 'Steam', 'OneDrive', 'Teams') | ForEach-Object {
     $p = Get-Process $_ -ErrorAction SilentlyContinue
     if ($p) { '{0} ({1:N0} MB)' -f $_, (($p | Measure-Object WorkingSet64 -Sum).Sum / 1MB) }
@@ -746,4 +783,5 @@ if ($Snapshot) {
   })
   $form.Add_Shown({ $snapTimer.Start() })
 }
+if ($Check) { Write-Output "CHECK OK: tier $suggested ($($hw.Gpu), $($hw.Vram) GB graphics memory, $($hw.Ram) GB RAM); runner $($state.runner)"; exit 0 }
 [void]$form.ShowDialog()
