@@ -157,6 +157,24 @@ Which unfinished part each finished part depends on. Done when: a tester's PC co
 - 46. **DLSS upscaling in place of the game's** (plan-30fps S8; was not listed; user must supply the SDK files).
 - 47. **The game's own quality settings, found by reverse engineering** (plan-30fps S10; user asked 2026-11-30 20:58; was not listed).
 - 48. Memory market that prices every MB on the card (2026-12-01 02:14; part of #36).
+## The user's memory system (2026-11-30 20:11 to 2026-12-01 16:31): one design, its parts belong together
+
+Tag all data, decide where each piece lives when it is allocated, remember it for the next run, get better each run.
+
+| Part (as agreed) | State |
+|---|---|
+| Census of how each copy is used | Built. Of copy traffic, 90% is data the CPU writes and the card reads |
+| Allocation-time router with a tag file kept between runs | **Not built, and was never in this ledger** |
+| Gathering; aliases in their own pool | Gathering built; real alias pool not (#16) |
+| Heat map on the game's frame clock, saved between runs | Built, off |
+| Read-mostly data on the card | **Not working:** run fit-c1 moved 0 copies to the card; copies classed read-mostly: 114 MB on the card, 1,262 MB in RAM |
+| Write-mostly data in RAM, read there with no copy | **Opposite today:** 414 MB on the card, 39 MB in RAM (by copy, hottest page decides, so an overcount). Reading in place is blocked on Windows for aliased pages |
+| Evict the coldest when the card is full | Built, but freed only 12 MB in fit-c1 |
+| Young/old pages, compaction | Not built (#16) |
+| Tie to SSD streaming | Not built (#20) |
+| Small model that predicts what comes next | Not built (#27) |
+
+49. **Next: make placement follow the design.** Move write-mostly copies off the card, use that room for the hottest read-mostly copies, then the router and tag file. Measure with STEADY. Gain not known.
 **Order set by the user 2026-12-02: stage 4, then 5, then 6, then other PCs (stages 1-3 as testers answer). Goal: 30 real FPS, without made frames, on the test laptop.** Needs at most 33 ms a frame on the card (~60 now) and on the submitting thread (~38-49 now); whether that is reachable is not known. First: the card's floor at 40% and 20% scale (floor-40, floor-20).
 
 **Scoring corrected 2026-12-02 (stage 2).** The old "~45 s in the world" was 45 log lines, one about every 5 s, and that window began in the opening scenes. New score: last 90 s by time (`STEADY`). Rescored: normal runs (fit-a1/a2/a3, wide-1, cq0-b, room-off) 12.9-13.2; heat + card fit (c1/c2/c3) 13.3/12.8/13.1 = no difference (the earlier "costs ~0.5 FPS" was wrong); heat only 12.6 (one run); compute queue 13.0/12.8 = no difference; less graphics memory (room-a/b) 12.2/12.0 = about 0.9 slower, so the cap or the smaller mirror costs speed. hooks-a/b are 13.1/13.4. Same place and same length only; a run from a save (#30) is still wanted.
