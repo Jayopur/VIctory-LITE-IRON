@@ -55,7 +55,7 @@ layout: `Steel.cmd`, README, LICENSE at the top, everything else in `engine\`. T
 | Card fit by heat: residency priority by heat for card copies, mirror tiles high, idle render targets low, cold copies off the card when over budget | `VICTORY_CARD_FIT=1` (off) | (this commit) | works (400 MB of idle targets lowered); **no FPS gain**: heat off 11.9/11.9, heat+fit 11.0/11.5. The card is ~95% busy on the title's own work, not short of memory |
 | Render-target map: targets by time since last use, the largest named | `VICTORY_VRAM_STATS=1` | (this commit) | 1.28 GB of targets: 880 MB used every 2 s, ~400 MB idle 30 s+; three 3840x2160 targets used every frame (see To build #38) |
 | Card meter marks: lists drawing into 4K-wide targets or depth summed (`!target` / `!depth`) | — | (this commit) | tool; settled #38 |
-| AMD tester fixes: launcher opens without nvidia-smi; benchmark runs without it; MID no longer crashes at start | — | f1586ed, (this commit) | MID crash was the pinned render scale: above 0.7 the title reads an empty table entry at start (0xc0000005, read 0x68, RVA 0xb5a5f8). Scales above 0.7 are no longer pinned; MID uses 0.7 |
+| AMD tester fixes: launcher opens without nvidia-smi; benchmark runs without it; MID no longer crashes at start | — | f1586ed, (this commit) | CORRECTED: the MID crash here was a different one (seen in amdxc64.dll, the integrated card's driver) and was not shown to be the testers' (RVA 0xb5a5f8). The 0.7 limit did not help the tester. Their log shows root signature flags c00 refused (Windows 10's old Direct3D); the launcher now offers Microsoft's runtime there. Not yet confirmed by a tester |
 | Linux handoff pack | C:\Games\linux-handoff | — | — |
 
 ## To build (in order)
@@ -169,4 +169,4 @@ What you asked for on 2026-12-01, in your order, and where each stands.
 | Resolution as the card lever | 0.6 -> 0.5 render scale saved only ~6 ms of card time earlier; most card time is fixed compute |
 | Shrinking the 3840x2160 targets (ledger #38) | their lists cost ~0.45 ms a frame of ~61 (card meter marks `!target` / `!depth`, run wide-1); the memory (125 MB) does not limit the card either |
 | Compute queue beside drawing (`VICTORY_COMPUTE_QUEUE=3`), re-test with pipelining | 11.8 / 12.4 / 11.8 FPS (cq3-a / cq0-b / cq3-c, Dec 2); lists stretch (card sum 60 -> 66-69 ms), frame unchanged. Why is not measured (bandwidth is a guess) |
-| Pinning render scale above 0.7 | crashes the title at start (0.74, 0.75); now refused by the loader |
+| Pinning render scale above 0.7 | 0.74 and 0.75 ended early on the laptop, cause not known; no longer pinned, as a precaution |

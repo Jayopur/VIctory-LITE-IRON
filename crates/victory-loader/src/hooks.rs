@@ -157,12 +157,11 @@ fn parse_scale(text: &str) -> Option<f32> {
     (0.2..=1.0).contains(&v).then_some(v)
 }
 
-/// The most a scale may be pinned to. Above it the title reads an empty
-/// entry of one of its tables a few lists after start (`0xc0000005`, read
-/// 0x68, title RVA 0xb5a5f8): a tester's RX 6700 XT on the steel-v3 MID tier
-/// (0.75), reproduced on the RTX 3050 Ti at 0.75 and 0.74; 0.6, 0.66 and 0.7
-/// run. A larger scale asked for is not pinned: the title keeps its own
-/// (as with no `VICTORY_RENDER_SCALE`, which starts).
+/// The most a scale may be pinned to: a precaution. 0.74 and 0.75 each ended
+/// early on the test laptop and 0.6, 0.66, 0.7 ran, but a later 0.75 run
+/// crashed in the integrated AMD card's driver (amdxc64.dll), so the cause is
+/// not known. Not the testers' crash (title RVA 0xb5a5f8). A larger scale
+/// asked for is not pinned.
 const MOST_PINNED_SCALE: f32 = 0.7;
 
 /// Whether `scale` may be pinned ([`MOST_PINNED_SCALE`]).
@@ -196,7 +195,7 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
         match parse_scale(&text) {
             Some(scale) if !pinnable(scale) => tracing::warn!(
                 scale,
-                "{RENDER_SCALE_ENV} above {MOST_PINNED_SCALE} crashes the title at start when pinned: not pinned, the title keeps its own scale"
+                "{RENDER_SCALE_ENV} above {MOST_PINNED_SCALE} ended early in tests when pinned: not pinned, the title keeps its own scale"
             ),
             Some(scale) => {
                 // With the own upscaler forced, FSR is left as it is.
@@ -253,7 +252,7 @@ mod tests {
         assert_eq!(parse_scale("0.1"), None);
         assert_eq!(parse_scale("1.5"), None);
         assert_eq!(parse_scale("half"), None);
-        // Above 0.7 a pinned scale crashes the title at start: not pinned.
+        // Above 0.7 a scale is not pinned (a precaution).
         assert!(pinnable(parse_scale("0.7").unwrap()));
         assert!(pinnable(parse_scale("0.5").unwrap()));
         assert!(!pinnable(parse_scale("0.74").unwrap()));
