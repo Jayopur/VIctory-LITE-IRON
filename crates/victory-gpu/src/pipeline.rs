@@ -652,7 +652,24 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && (skipped_shader(pipeline(this)).is_some() || rests(pipeline(this)))
+}
+
+/// `VICTORY_EVERY_OTHER=<hash>,...` (off by default): compute passes of these
+/// shaders run every second frame; in between what they wrote last stays.
+/// Wrong for a pass whose output moves between buffers from frame to frame
+/// or is cleared first: each is to be looked at on screen.
+#[cfg(windows)]
+fn rests(p: &Pipeline) -> bool {
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        let parsed = parse_skip_hashes(&std::env::var("VICTORY_EVERY_OTHER").unwrap_or_default());
+        if !parsed.is_empty() {
+            tracing::warn!(count = parsed.len(), "VICTORY_EVERY_OTHER: compute passes run every second frame");
+        }
+        parsed
+    });
+    !hashes.is_empty() && crate::frame::current() % 2 == 1 && p.shaders.iter().any(|s| hashes.contains(&s.hash))
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
