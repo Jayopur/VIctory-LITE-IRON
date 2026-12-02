@@ -113,3 +113,20 @@ from plain card heaps, which may be tile-mapped) is the way around the aliasing 
 
 `VICTORY_WIDE_ADAPT=1` (ours: `wide_each` measures before it spreads) measured no difference (11.1 vs
 11.2 fps); off.
+
+## Pool mirror, phase A (`VICTORY_POOL_MIRROR=1277`, off): measured, not ready
+
+`crate::mirror`: the 1277 MiB pool's tiles in default heaps, a reserved buffer per copy over them (its
+own states), new tiles filled whole and the CPU's written 4 KiB parts sent once per submission from the
+write watch's journal and the writers' notices, ahead of the lists; shader writes copied back by the card
+behind them (never triggered: placed copies declare none).
+
+RTX 3050 Ti laptop, Series S, 6-minute runs:
+- the CPU side works: pool refreshes 3,000-4,000/s -> 24/s; preparing 62-66 -> 45-47 ms a frame;
+  asking 6-8 -> 1.8 ms;
+- the picture breaks (a character without skin, then black frames): this fork treats a placed copy as
+  "the card reads title memory itself" in ~20 places (`place.is_some()`: CPU-side buffer copies in title
+  memory, skipped declarations, ...), which a mirror is not. Mirror copies need a kind of their own.
+- the card got slower (67 -> 95 ms a frame): 264 MB more in a 4 GB card already over its budget
+  (3.45 vs 3.0 GB); a lower texture budget did not bring it down. Reading the pool over PCIe was not
+  what held the card back here.

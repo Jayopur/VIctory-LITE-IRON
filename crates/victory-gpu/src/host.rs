@@ -6218,6 +6218,20 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        // What shaders may write in copies over the pool's mirror: copied
+        // back into the title's memory behind the lists (`crate::mirror`).
+        let mirror_written: Vec<(ID3D12Resource, Vec<(usize, usize)>)> = declared
+            .iter()
+            .filter(|(s, _)| crate::mirror::is_ours(&s.buffer))
+            .map(|(s, r)| (s.buffer.clone(), r.clone()))
+            .chain(
+                picked
+                    .written
+                    .iter()
+                    .filter(|(s, _, _)| crate::mirror::is_ours(&s.buffer))
+                    .map(|(s, at, len)| (s.buffer.clone(), vec![(*at as usize, (*at + *len) as usize)])),
+            )
+            .collect();
         let card = self.card_before(&declared, &picked, flown);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -6260,6 +6274,9 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // The pool's mirror: new tiles mapped and what the title's CPU
+            // wrote sent, ahead of the lists that read it.
+            crate::mirror::before(&self.device, &self.queue, FINISHED.load(Ordering::Acquire));
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6268,6 +6285,9 @@ impl Host {
                     mark = self.send(&lists[from..to], to == lists.len()).or(mark);
                     from = to;
                 }
+                // What the lists' shaders wrote in the mirror, into the
+                // title's memory before the fence says they are done.
+                crate::mirror::after(&self.device, &self.queue, &mirror_written, *submitted);
                 let signalled = self.queue.Signal(&self.fence, *submitted);
                 self.mark(*submitted, mark);
                 signalled

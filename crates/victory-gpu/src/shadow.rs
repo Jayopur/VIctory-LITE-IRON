@@ -5378,6 +5378,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        // Over the pool's mirror in the card's memory (`crate::mirror`,
+        // `VICTORY_POOL_MIRROR`), big or not.
+        if let Some(placed) = crate::mirror::placed(key.0, len) {
+            entry.shadow = Some(crate::usage::registered(Arc::new(Shadow::placed(placed, key.0, len, false))));
+            return entry.shadow.clone();
+        }
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         // Above 4 GiB (`VICTORY_PORT_HIGH`) the big ones stay in the card's
@@ -5761,7 +5767,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::mirror::placed(start, len)
+        .or_else(|| crate::port::place_for(start, len, true))
+        .or_else(|| crate::inplace::place_for(start, len, true))
+    {
         let shadow = crate::usage::registered(Arc::new(Shadow::placed(placed, start, len, true)));
         note(&shadow);
         map.insert((start, len), shadow.clone());

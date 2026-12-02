@@ -26,6 +26,7 @@ pub mod console;
 mod copystat;
 mod cardmeter;
 mod census;
+mod mirror;
 mod heat;
 mod heap;
 #[cfg(all(windows, feature = "diagnostics"))]

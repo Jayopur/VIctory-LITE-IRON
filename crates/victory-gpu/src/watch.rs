@@ -1119,6 +1119,7 @@ fn placeholder(block: usize) -> bool {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     crate::census::allocated(at, len);
+    crate::mirror::allocated(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -2123,6 +2124,7 @@ pub fn writing(at: usize, len: usize) {
     if no_guards() {
         forget_clean(&mut guards_timed(), at, len);
     }
+    crate::mirror::wrote(at, len);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
@@ -2164,6 +2166,8 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
+        // The kernel's bytes are there now: the mirror sends them.
+        crate::mirror::wrote(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -2245,6 +2249,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         }
         forget_clean(&mut g, at, len);
     }
+    crate::mirror::wrote(at, len);
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
 }
