@@ -53,15 +53,17 @@ const RING: usize = 32;
 const LISTS: usize = 4;
 
 const SOURCE: &str = r#"
-#define RSM "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=2)), DescriptorTable(UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
-#define RSS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=4), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RSM "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=3)), DescriptorTable(UAV(u0, numDescriptors=2)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RSS "RootConstants(num32BitConstants=8, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=5), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 SamplerState lin : register(s0);
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 
-cbuffer M : register(b0) { uint2 size; uint block; uint unused; };
+cbuffer M : register(b0) { uint2 size; uint block; uint has_gmv; };
 Texture2D<float4> prevm : register(t0);
 Texture2D<float4> curm : register(t1);
+Texture2D<float2> gmvm : register(t2);
 RWTexture2D<float2> motion : register(u0);
+RWTexture2D<float4> pairs : register(u1);
 
 float cost(float2 c, float2 v, float step, float2 px) {
     float sad = 0;
@@ -100,13 +102,19 @@ void cs(uint3 id : SV_DispatchThreadID) {
         }
     }
     motion[id.xy] = best_v;
+    // For the calibration of the title's motion vectors: its vector at the
+    // block's centre beside the block's motion found here (and how well the
+    // search matched, in w).
+    float2 m = has_gmv != 0 ? gmvm.SampleLevel(lin, c * px, 0) : float2(0, 0);
+    pairs[id.xy] = float4(m, best_v);
 }
 
-cbuffer S : register(b0) { float t; uint sblock; uint overlay; float lean; };
+cbuffer S : register(b0) { float t; uint sblock; uint overlay; float lean; uint use_gmv; float gsx; float gsy; float unused2; };
 Texture2D<float4> prevs : register(t0);
 Texture2D<float4> curs : register(t1);
-Texture2D<float2> motions : register(t2);
-Texture2D<float4> over : register(t3);
+Texture2D<float2> gmvs : register(t2);
+Texture2D<float2> motions : register(t3);
+Texture2D<float4> over : register(t4);
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 
 [RootSignature(RSS)]
@@ -126,10 +134,11 @@ float4 ps(V v) : SV_Target {
         motions.GetDimensions(mw, mh);
         float2 px = 1.0 / float2(w, h);
         float2 p = v.uv * float2(w, h);
-        // One smooth motion field: the blocks' motion blended between block
-        // centres. (Each pixel picking its own best block made neighbouring
-        // pixels move differently: edges and fine detail wobbled.)
-        float2 mv = motions.SampleLevel(lin, p / (float2(mw, mh) * sblock), 0);
+        // The title's own motion vectors, calibrated (exact per pixel), or
+        // one smooth field of the blocks' motion found from the pictures.
+        float2 mv = use_gmv != 0
+            ? gmvs.SampleLevel(lin, v.uv, 0) * float2(gsx, gsy)
+            : motions.SampleLevel(lin, p / (float2(mw, mh) * sblock), 0);
         float3 a = prevs.SampleLevel(lin, (p - mv * t) * px, 0).rgb;
         float3 c = curs.SampleLevel(lin, (p + mv * (1 - t)) * px, 0).rgb;
         float best = dot(abs(a - c), float3(1, 1, 1));
@@ -213,6 +222,16 @@ pub(crate) struct FrameGen {
     /// Whether the newest frame came with an interface plane.
     with_over: bool,
     motion: Option<(ID3D12Resource, (u32, u32))>,
+    /// Per block: the title's motion vector there and the motion found from
+    /// the pictures (for the calibration), and its read-backs (ring).
+    pairs: Option<(ID3D12Resource, (u32, u32))>,
+    readbacks: Vec<(ID3D12Resource, *mut u8, u32, (u32, u32))>,
+    rb_next: usize,
+    /// The title's motion vectors as pixels of the scene: scale per axis,
+    /// how well they agree with the pictures (0..1), whether they are used.
+    gmv_scale: (f32, f32),
+    gmv_quality: f32,
+    use_gmv: bool,
     /// Pacing: lists for the real frame shown later, and when each last ran.
     lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
     next_list: usize,
@@ -279,6 +298,12 @@ impl FrameGen {
                 over: None,
                 with_over: false,
                 motion: None,
+                pairs: None,
+                readbacks: Vec::new(),
+                rb_next: 0,
+                gmv_scale: (0.0, 0.0),
+                gmv_quality: 0.0,
+                use_gmv: false,
                 lists,
                 next_list: 0,
                 fence,
@@ -379,15 +404,17 @@ impl FrameGen {
         }
     }
 
-    /// A descriptor set: older frame, newest frame, motion, interface plane
-    /// (or a null view), then motion for writing.
+    /// A descriptor set: 0 older frame, 1 newest frame, 2 the title's motion
+    /// vectors (our copy, [`gmv`], or a null view), 3 block motion, 4
+    /// interface plane (or a null view), 5 block motion for writing, 6 the
+    /// calibration pairs for writing.
     fn views(&mut self, host: &Host) -> windows::core::Result<(ID3D12DescriptorHeap, u64)> {
         if self.heaps.len() < RING {
             // SAFETY: plain creation.
             let heap: ID3D12DescriptorHeap = unsafe {
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 5,
+                    NumDescriptors: 7,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })?
@@ -408,28 +435,34 @@ impl FrameGen {
             // SAFETY: a slot of our heap; a live resource or a typed null view.
             unsafe { host.device.CreateShaderResourceView(resource, Some(&desc), at(i)) };
         };
+        let uav = |resource: &ID3D12Resource, format: DXGI_FORMAT, i: usize| {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+            // SAFETY: a slot of our heap; a live resource.
+            unsafe { host.device.CreateUnorderedAccessView(resource, None, Some(&desc), at(i)) };
+        };
         let newest = self.frames[self.newest].as_ref();
         let older = if self.have >= 2 { self.frames[1 - self.newest].as_ref() } else { newest };
         if let (Some(o), Some(n)) = (older, newest) {
             srv(Some(&o.texture), o.view, 0);
             srv(Some(&n.texture), n.view, 1);
         }
-        match &self.motion {
-            Some((m, _)) => {
-                srv(Some(m), DXGI_FORMAT_R16G16_FLOAT, 2);
-                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R16G16_FLOAT,
-                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                    ..Default::default()
-                };
-                // SAFETY: a slot of our heap; a live resource.
-                unsafe { host.device.CreateUnorderedAccessView(m, None, Some(&desc), at(4)) };
-            }
+        match gmv() {
+            Some(g) => srv(Some(&g), DXGI_FORMAT_R16G16_FLOAT, 2),
             None => srv(None, DXGI_FORMAT_R16G16_FLOAT, 2),
         }
+        match &self.motion {
+            Some((m, _)) => {
+                srv(Some(m), DXGI_FORMAT_R16G16_FLOAT, 3);
+                uav(m, DXGI_FORMAT_R16G16_FLOAT, 5);
+            }
+            None => srv(None, DXGI_FORMAT_R16G16_FLOAT, 3),
+        }
         match (&self.over, self.with_over) {
-            (Some(o), true) => srv(Some(&o.texture), o.view, 3),
-            _ => srv(None, DXGI_FORMAT_R8G8B8A8_UNORM, 3),
+            (Some(o), true) => srv(Some(&o.texture), o.view, 4),
+            _ => srv(None, DXGI_FORMAT_R8G8B8A8_UNORM, 4),
+        }
+        if let Some((p, _)) = &self.pairs {
+            uav(p, DXGI_FORMAT_R32G32B32A32_FLOAT, 6);
         }
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
         Ok((heap, gpu))
@@ -454,27 +487,74 @@ impl FrameGen {
         let pso = self.made_pso(host, format)?;
         let (heap, gpu) = self.views(host)?;
         let step = self.step as u64;
+        let has_gmv = gmv().is_some();
         // SAFETY: per the caller.
         unsafe {
             list.SetDescriptorHeaps(&[Some(heap)]);
-            if motion_first && let Some((motion, (mw, mh))) = &self.motion {
+            if motion_first
+                && let (Some((motion, (mw, mh))), Some((pairs, _))) = (&self.motion, &self.pairs)
+            {
                 let newest = self.frames[self.newest].as_ref().map_or((0, 0), |p| (p.size.0 as u32, p.size.1));
-                list.ResourceBarrier(&[transition(motion, READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.ResourceBarrier(&[
+                    transition(motion, READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(pairs, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
                 list.SetComputeRootSignature(&self.motion_root);
                 list.SetPipelineState(&self.motion_pso);
-                let constants = [newest.0, newest.1, BLOCK, 0];
+                let constants = [newest.0, newest.1, BLOCK, u32::from(has_gmv)];
                 list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
-                list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu + 4 * step });
+                list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu + 5 * step });
                 list.Dispatch(mw.div_ceil(8), mh.div_ceil(8), 1);
-                list.ResourceBarrier(&[transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, READ)]);
+                list.ResourceBarrier(&[
+                    transition(motion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, READ),
+                    transition(pairs, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                // The pairs to the CPU, read some frames later (`calibrate`).
+                let n = self.readbacks.len();
+                if has_gmv && n > 0 {
+                    let (rb, _, pitch, size) = &self.readbacks[self.rb_next % n];
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(rb),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                    Width: size.0,
+                                    Height: size.1,
+                                    Depth: 1,
+                                    RowPitch: *pitch,
+                                },
+                            },
+                        },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(pairs),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    self.rb_next += 1;
+                }
             }
             let rtv = host.rtv(Some(back), None);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetGraphicsRootSignature(&self.made_root);
             list.SetPipelineState(&pso);
-            let constants = [t.to_bits(), BLOCK, u32::from(self.with_over), lean().to_bits()];
-            list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            let use_gmv = self.use_gmv && has_gmv;
+            let constants = [
+                t.to_bits(),
+                BLOCK,
+                u32::from(self.with_over),
+                lean().to_bits(),
+                u32::from(use_gmv),
+                self.gmv_scale.0.to_bits(),
+                self.gmv_scale.1.to_bits(),
+                0,
+            ];
+            list.SetGraphicsRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
             list.SetGraphicsRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: width as f32, Height: height as f32, MaxDepth: 1.0, ..Default::default() }]);
@@ -482,6 +562,48 @@ impl FrameGen {
             list.DrawInstanced(3, 1, 0, 0);
         }
         Ok(())
+    }
+
+    /// The title's motion vectors against the motion found from the pictures,
+    /// from a read-back some presents old: a scale per axis (least squares,
+    /// sign included) and how well they agree, smoothed. They are used once
+    /// they agree well (`VICTORY_FRAME_GEN_GMV=0`: never).
+    fn calibrate(&mut self) {
+        let n = self.readbacks.len();
+        if n == 0 || self.rb_next < n {
+            return;
+        }
+        // The oldest of the ring: written n - 1 presents ago.
+        let (_, data, pitch, (w, h)) = self.readbacks[self.rb_next % n];
+        let (mut mm, mut mv, mut vv) = ([0f64; 2], [0f64; 2], [0f64; 2]);
+        let mut count = 0u32;
+        for y in 0..h {
+            for x in 0..w {
+                // SAFETY: inside our mapped read-back buffer.
+                let p = unsafe { std::slice::from_raw_parts(data.add((y * pitch) as usize + x as usize * 16).cast::<f32>(), 4) };
+                let (m, v) = ([p[0] as f64, p[1] as f64], [p[2] as f64, p[3] as f64]);
+                if !(m[0].is_finite() && m[1].is_finite() && v[0].is_finite() && v[1].is_finite()) || v[0].abs() + v[1].abs() < 0.75 {
+                    continue;
+                }
+                count += 1;
+                for k in 0..2 {
+                    mm[k] += m[k] * m[k];
+                    mv[k] += m[k] * v[k];
+                    vv[k] += v[k] * v[k];
+                }
+            }
+        }
+        if count < 32 || mm[0] < 1e-12 || mm[1] < 1e-12 {
+            return;
+        }
+        let scale = [mv[0] / mm[0], mv[1] / mm[1]];
+        // Correlation per axis, the weaker of the two.
+        let r = (0..2).map(|k| (mv[k] / (mm[k] * vv[k]).sqrt().max(1e-12)).abs()).fold(1.0, f64::min);
+        let a = 0.2f32;
+        self.gmv_scale = (self.gmv_scale.0 * (1.0 - a) + scale[0] as f32 * a, self.gmv_scale.1 * (1.0 - a) + scale[1] as f32 * a);
+        self.gmv_quality = self.gmv_quality * (1.0 - a) + r as f32 * a;
+        let allowed = gmv_asked();
+        self.use_gmv = allowed && self.gmv_quality > 0.6;
     }
 
     /// At a real frame's present: copies its planes in and draws into `back`
@@ -557,6 +679,63 @@ impl FrameGen {
                 )
             };
             self.motion = m.map(|m| (m, blocks));
+            // The calibration pairs, the same size, kept in COPY_SOURCE between
+            // uses, and a ring of read-backs of them.
+            let pdesc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ..mdesc };
+            let mut p: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            let _ = unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &pdesc,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    None,
+                    &mut p,
+                )
+            };
+            self.pairs = p.map(|p| (p, blocks));
+            self.readbacks.clear();
+            self.rb_next = 0;
+            let pitch = (blocks.0 * 16).next_multiple_of(256);
+            for _ in 0..4 {
+                let rdesc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: (pitch * blocks.1) as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut r: Option<ID3D12Resource> = None;
+                // SAFETY: plain creation and a lasting map of our own read-back buffer.
+                unsafe {
+                    if host
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &rdesc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut r,
+                        )
+                        .is_ok()
+                        && let Some(r) = r
+                    {
+                        let mut data = std::ptr::null_mut();
+                        if r.Map(0, None, Some(&mut data)).is_ok() {
+                            self.readbacks.push((r, data.cast(), pitch, blocks));
+                        }
+                    }
+                }
+            }
+        }
+        if self.have >= 2 {
+            self.calibrate();
         }
         let made = self.have >= 2 && self.motion.is_some();
         let now = Instant::now();
@@ -658,6 +837,10 @@ impl FrameGen {
             real_paced = s.real_later,
             real_early = s.real_early,
             delay_ms = format_args!("{:.0}", self.interval * 500.0),
+            game_vectors = gmv().is_some(),
+            game_vectors_used = self.use_gmv,
+            game_vectors_scale = format_args!("{:.2},{:.2}", self.gmv_scale.0, self.gmv_scale.1),
+            game_vectors_fit = format_args!("{:.2}", self.gmv_quality),
             "Native Frame Gen Engine: frames shown (made + real) in the last 10 s"
         );
         self.stats = Stats { since: Some(now), ..Stats::default() };
@@ -671,4 +854,131 @@ fn lean() -> f32 {
     *LEAN.get_or_init(|| {
         std::env::var("VICTORY_FRAME_GEN_LEAN").ok().and_then(|v| v.trim().parse().ok()).filter(|v: &f32| v.is_finite()).unwrap_or(0.15)
     })
+}
+
+// ---------------------------------------------------------------------------
+// The title's own motion vectors, for made frames without guessing.
+//
+// Found by the render-target census (RTX 3050 Ti laptop, Series S): a
+// two-channel 16-bit float target at the scene's size, bound with five other
+// targets of that size (the geometry pass), ~130 times a second. When a list
+// leaves it as a target, it is copied into a texture of ours there, through
+// the list's own state tracking (`crate::draw`'s `set_targets`), so the made
+// frame at the present reads this frame's vectors in a state we know.
+// ---------------------------------------------------------------------------
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The title resource that holds its motion vectors, once found (0: not yet).
+static GMV_TITLE: AtomicUsize = AtomicUsize::new(0);
+/// The target seen most lately as one, and how many times in a row.
+static CANDIDATE: Mutex<(usize, u32)> = Mutex::new((0, 0));
+/// Our copy of the vectors.
+static GMV: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
+
+/// Our copy of the title's motion vectors, if there is one.
+pub(crate) fn gmv() -> Option<ID3D12Resource> {
+    GMV.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The title resource that holds its motion vectors (0: not found yet).
+pub(crate) fn gmv_title() -> usize {
+    GMV_TITLE.load(Ordering::Relaxed)
+}
+
+/// Title resource `title` (host texture `texture`) is bound as target
+/// `slot` of `count`: a two-channel 16-bit float target in a pass of five
+/// targets or more is a candidate; the same one 50 times is it.
+pub(crate) fn note_target(title: usize, texture: &ID3D12Resource, count: usize) {
+    if !on() || !gmv_asked() || count < 5 || GMV_TITLE.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if d.Format != DXGI_FORMAT_R16G16_FLOAT || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return;
+    }
+    let mut c = CANDIDATE.lock().unwrap_or_else(|e| e.into_inner());
+    if c.0 == title {
+        c.1 += 1;
+        if c.1 == 50 {
+            GMV_TITLE.store(title, Ordering::Relaxed);
+            tracing::warn!(
+                width = d.Width,
+                height = d.Height,
+                "Native Frame Gen Engine: the title's motion vectors found (a two-channel 16-bit float target of the geometry pass); made frames calibrate them against the pictures"
+            );
+        }
+    } else {
+        *c = (title, 1);
+    }
+}
+
+/// Copies the title's motion vectors (`from`, in COPY_SOURCE) into ours, in
+/// `list` (ours is kept readable between uses).
+///
+/// # Safety
+/// An open list; a live texture in COPY_SOURCE in it.
+pub(crate) unsafe fn copy_vectors(list: &ID3D12GraphicsCommandList, from: &ID3D12Resource) {
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: a live resource.
+    let d = unsafe { from.GetDesc() };
+    let ours = {
+        let mut g = GMV.lock().unwrap_or_else(|e| e.into_inner());
+        let fits = g.as_ref().is_some_and(|o| {
+            // SAFETY: a live resource.
+            let od = unsafe { o.GetDesc() };
+            od.Width == d.Width && od.Height == d.Height
+        });
+        if !fits {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: d.Width,
+                Height: d.Height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R16G16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let mut t: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            let _ = unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    READ,
+                    None,
+                    &mut t,
+                )
+            };
+            *g = t;
+        }
+        g.clone()
+    };
+    let Some(ours) = ours else { return };
+    // SAFETY: per the caller; our texture is readable between uses.
+    unsafe {
+        list.ResourceBarrier(&[transition(&ours, READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        let at = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(r),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&at(&ours), 0, 0, 0, &at(from), None);
+        list.ResourceBarrier(&[transition(&ours, D3D12_RESOURCE_STATE_COPY_DEST, READ)]);
+    }
+}
+
+/// `VICTORY_FRAME_GEN_GMV=1`: look for the title's motion vectors and copy
+/// them for the made frames. Off by default: the target this finds (a
+/// two-channel 16-bit float target of the geometry pass) did not agree with
+/// the pictures' motion (fit 0.05-0.11, the scale changing sign; RTX 3050 Ti
+/// laptop, 2026-12-02): not motion vectors (likely packed normals; the title
+/// may make its motion in a compute pass), and its copies cost card time.
+fn gmv_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAME_GEN_GMV").is_some_and(|v| v == "1"))
 }

@@ -162,3 +162,16 @@ The arenas are taken out of the guards (as VIctory-SandBar does, GPL-3.0: the ti
 them): a block is copied on first sight and then only when a writer tells (`watch::forget_clean`).
 Arena refreshes 1,200/s -> 126/s (106-168 -> 5 MB/s); 12.6-13.0 fps (unchanged within noise); and a
 texture that was stale before (a character's shirt, noisy until now) is right.
+
+## Frame generation, now (`VICTORY_FRAME_GEN=1`, opt-in)
+
+With the mirror, pipelining and arena upload: ~24 frames shown a second from ~12 real (real 11.4 against
+12.6-13 without it), real frames paced on time 92-100 %, the HUD sharp, the slowest tenth of real frames
+steadier (8.4 fps).
+
+The title's motion vectors: the render-target census (`VICTORY_RT_CENSUS=1`) found one two-channel 16-bit
+float target at the scene's size, bound with five others in the geometry pass. Copied at each pass change
+through the list's own state tracking and calibrated against the pictures' motion (least squares per
+axis, `framegen::calibrate`), it fit 0.05-0.11 with the scale changing sign: not motion vectors. The hunt
+is off (`VICTORY_FRAME_GEN_GMV=1` turns it on); the title's motion is likely made in a compute pass, which
+a census of unordered-access targets would find next.

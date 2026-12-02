@@ -1206,6 +1206,10 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        // Whether the title's motion vectors were a target until now
+        // (`crate::framegen`): left now, they are copied for frame generation.
+        let vectors = crate::framegen::gmv_title();
+        let had_vectors = vectors != 0 && self.targets.contains(&vectors);
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
@@ -1234,10 +1238,36 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            crate::rtcensus::note(texture, views.len(), handles.len());
+            crate::framegen::note_target(record.resource as usize, texture, handles.len());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
+        }
+        if had_vectors && !self.targets.contains(&vectors) {
+            // Through the list's own state tracking, as the title's barriers
+            // go: a target (as it was just bound; recorded only if this is
+            // the list's first use), a copy source for the copy, a target
+            // again for whatever the title does next.
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as S;
+            const RENDER_TARGET: u32 = 0x4;
+            const COPY_SOURCE: u32 = 0x800;
+            let this = vectors as crate::object::This;
+            // SAFETY: an open list; the title's live texture, moved only
+            // between states its flags allow.
+            unsafe {
+                if let Some((t, before)) = list.transition(this, RENDER_TARGET) {
+                    list.list.ResourceBarrier(&[crate::host::transition(t, S(before as i32), S(RENDER_TARGET as i32))]);
+                }
+                if let Some((t, before)) = list.transition(this, COPY_SOURCE) {
+                    list.list.ResourceBarrier(&[crate::host::transition(t, S(before as i32), S(COPY_SOURCE as i32))]);
+                    crate::framegen::copy_vectors(&list.list, t);
+                }
+                if let Some((t, before)) = list.transition(this, RENDER_TARGET) {
+                    list.list.ResourceBarrier(&[crate::host::transition(t, S(before as i32), S(RENDER_TARGET as i32))]);
+                }
+            }
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
