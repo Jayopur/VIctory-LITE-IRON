@@ -293,9 +293,10 @@ pub(crate) fn wrote(at: usize, len: usize) {
 }
 
 /// Before a submission's lists, on the host's queue: new tiles mapped, and
-/// what changed sent, in a list of its own. `finished`: the newest
+/// what changed sent, in a list of its own. `reads`: the title ranges the
+/// submission's lists read through mirrored copies. `finished`: the newest
 /// submission the card has finished.
-pub(crate) fn before(device: &ID3D12Device, queue: &ID3D12CommandQueue, finished: u64) {
+pub(crate) fn before(device: &ID3D12Device, queue: &ID3D12CommandQueue, finished: u64, reads: &[(usize, usize)]) {
     let Some((pool, _)) = pool() else { return };
     let started = std::time::Instant::now();
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,14 +311,24 @@ pub(crate) fn before(device: &ID3D12Device, queue: &ID3D12CommandQueue, finished
     }
     let new_bytes = (fresh.len() * TILE) as u64;
     let notices = std::mem::take(&mut s.notices);
+    // The tiles this submission's lists read (their refresh steps of mirrored
+    // copies), joined: asking the kernel about every mirrored tile at each
+    // submission was a fifth of the submitting thread (`GetWriteWatch` over
+    // ~265 MB, 17 times a frame). A tile not read now keeps its asking, and
+    // what was written there is found when a submission reads it.
+    let mut tiles_read: Vec<(usize, usize)> = reads
+        .iter()
+        .filter_map(|&(a, b)| {
+            let (a, b) = (a.max(pool), b.min(pool + s.tiles.len() * TILE));
+            (a < b).then(|| ((a - pool) / TILE, (b - pool).div_ceil(TILE)))
+        })
+        .collect();
+    tiles_read.sort_unstable();
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    for t in 0..s.tiles.len() {
-        if s.tiles[t].is_none() {
-            continue;
-        }
+    for (from, to) in tiles_read {
         match runs.last_mut() {
-            Some((_, end)) if t - *end <= 64 => *end = t + 1,
-            _ => runs.push((t, t + 1)),
+            Some((_, end)) if from <= *end + 4 => *end = (*end).max(to),
+            _ => runs.push((from, to)),
         }
     }
     let mut written = 0u64;
@@ -644,4 +655,9 @@ fn line(_started: std::time::Instant) {
         copied_back_mb = s[9] >> 20,
         "pool mirror (VICTORY_POOL_MIRROR): since the start"
     );
+}
+
+/// Whether the pool is mirrored in this run.
+pub(crate) fn in_use() -> bool {
+    pool().is_some()
 }

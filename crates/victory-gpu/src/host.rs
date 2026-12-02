@@ -6233,6 +6233,23 @@ impl Host {
                     .map(|(s, at, len)| (s.buffer.clone(), vec![(*at as usize, (*at + *len) as usize)])),
             )
             .collect();
+        // What the lists read through copies over the pool's mirror: the
+        // mirror sends what the title's CPU wrote there, and only there.
+        let mirror_reads: Vec<(usize, usize)> = if mirror_written.is_empty() && !crate::mirror::in_use() {
+            Vec::new()
+        } else {
+            let mut reads = Vec::new();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::Refresh(shadow, address, len) = step
+                        && shadow.mirrored()
+                    {
+                        reads.push((*address, *address + *len));
+                    }
+                }
+            }
+            reads
+        };
         let card = self.card_before(&declared, &picked, flown);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -6277,7 +6294,7 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // The pool's mirror: new tiles mapped and what the title's CPU
             // wrote sent, ahead of the lists that read it.
-            crate::mirror::before(&self.device, &self.queue, FINISHED.load(Ordering::Acquire));
+            crate::mirror::before(&self.device, &self.queue, FINISHED.load(Ordering::Acquire), &mirror_reads);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
