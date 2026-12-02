@@ -660,6 +660,24 @@ $buildButton.Add_Click({
   Start-Script $text (Join-Path $DataDir 'build.cmd')
   Say 'Build started in a new window.' $Pal.Good
 })
+# Windows 10's own Direct3D 12 is too old for the translated shaders (root
+# signature flags c00 refused). Microsoft's newer runtime beside victory.exe
+# fixes that; it is fetched only if the player says yes.
+function Test-NeedsD3D12([string]$runner, [int]$build) {
+  if ($build -ge 22000 -or -not $runner) { return $false }
+  return -not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $runner) 'D3D12\D3D12Core.dll'))
+}
+function Confirm-D3D12([string]$runner) {
+  if (-not (Test-NeedsD3D12 $runner ([Environment]::OSVersion.Version.Build))) { return $true }
+  $q = "Windows 10's own Direct3D is too old for this game, and it will likely crash at the start.`r`n`r`nDownload Microsoft's newer Direct3D file now? (D3D12Core.dll, about 22 MB, from nuget.org. It is checked against Microsoft's signature and only goes in this folder. Microsoft's licence is saved beside it.)`r`n`r`nYes: download, then play.  No: play without it.  Cancel: go back."
+  $a = [System.Windows.Forms.MessageBox]::Show($q, 'VIctory LITE Steel', 'YesNoCancel', 'Question')
+  if ($a -eq 'Cancel') { return $false }
+  if ($a -eq 'No') { return $true }
+  $to = Join-Path (Split-Path -Parent $runner) 'D3D12'
+  $g = Start-Process powershell.exe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -To "{1}"' -f (Join-Path $PSScriptRoot 'get-d3d12.ps1'), $to) -Wait -PassThru
+  if ($g.ExitCode -ne 0 -or (Test-NeedsD3D12 $runner ([Environment]::OSVersion.Version.Build))) { Say 'The Direct3D file could not be downloaded. Check your connection and press PLAY again.' $Pal.Bad; return $false }
+  return $true
+}
 $playButton.Add_Click({
   # No game file yet: ask for it here instead of failing.
   if (-not $exeBox.Text.Trim() -or -not (Test-Path -LiteralPath $exeBox.Text.Trim())) {
@@ -671,6 +689,7 @@ $playButton.Add_Click({
   }
   Update-Preview
   if ($script:playProblem) { Say $script:playProblem $Pal.Bad; return }
+  if (-not (Confirm-D3D12 $runnerBox.Text.Trim())) { return }
   Sync-State
   $s2 = [ordered]@{}; foreach ($k in $state.Keys) { $s2[$k] = $state[$k] }
   $s2.action = $Actions[0]
