@@ -664,3 +664,14 @@ fn line(_started: std::time::Instant) {
 pub(crate) fn in_use() -> bool {
     pool().is_some()
 }
+
+/// `VICTORY_POOL_MIRROR_BACK=0`: what shaders write in mirrored copies stays
+/// on the card, none of it copied into title memory (VIctory-SandBar's
+/// `VICTORY_POOL_BACK=0`: the title reads back almost nothing of what the
+/// card writes there). On (1) by default: off broke the picture here (black
+/// frames, then the whole scene washed out white, as if the exposure the
+/// title reads back went missing; RTX 3050 Ti laptop, 2026-12-02).
+pub(crate) fn back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MIRROR_BACK").is_none_or(|v| v != "0"))
+}
