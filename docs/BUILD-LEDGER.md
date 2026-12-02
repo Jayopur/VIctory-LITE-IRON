@@ -189,6 +189,8 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 
 **Sharing render-target memory (#5), measured 2026-12-02 (share-1):** 739 targets, 1,222 MB; the title's own addresses overlap by only 69 MB (by our sizes, a guide). So sharing the way the title does frees at most about 69 MB; sharing beyond that needs proof that old contents are not needed. 394 MB of targets went unused 30 s or more. `host.placed` is never set true, so `VICTORY_TARGET_SWEEP` could never reclaim anything: the earlier ruling-out of it did not test it.
 
+**Parking idle targets (`VICTORY_TARGET_PARK=1`, off), 2026-12-02 (park-1):** nothing could be parked: 41 idle targets (283 MB, 1 MB or larger) are still referred to by something of ours (slots or lists), 34 MB more have a depth twin. 13.3 FPS, unchanged. Parking them anyway could lose the device if a shader reads one through a slot. Not tested: which holder it is, and whether a freed card is faster.
+
 Waiting on testers (steel-v3 zip of 2026-12-02 18:08 UTC, SAFE button): does SAFE reach the menu and the world on the Windows 10 PC (#42) and on the Radeon 8060S Linux PC (#43)? Whole logs asked for. Stage 2 goes on meanwhile.
 
 Built 2026-12-02: SAFE tier; shared-RAM chips detected (`VICTORY_UNIFIED`: no pool mirror or card copies for title buffers); start report in the log. All five settings started for 100 s on the laptop. Not confirmed on a shared-RAM chip or Windows 10.

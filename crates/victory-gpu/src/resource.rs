@@ -1262,6 +1262,8 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Moved off the card as idle ([`park_idle`]); back before its next use.
+    away: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1808,7 +1810,128 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
+    if let Some((host, _)) = made.as_ref()
+        && host.away.load(Relaxed)
+    {
+        unpark(host);
+    }
     made.clone()
+}
+
+/// Since the start: targets moved off the card and their bytes, brought back
+/// and their bytes, microseconds bringing back, system calls refused.
+#[cfg(windows)]
+static PARKED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Brings a parked target back to the card (under its `made` lock): its
+/// contents are as they were.
+#[cfg(windows)]
+fn unpark(host: &HostTexture) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    let (Some(gpu), Ok(page)) = (
+        crate::host::host(),
+        host.texture.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>(),
+    ) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    // SAFETY: a live resource of the device's; returns once it is resident.
+    match unsafe { gpu.device.MakeResident(&[Some(page)]) } {
+        Ok(()) => {
+            host.away.store(false, Relaxed);
+            PARKED[2].fetch_add(1, Relaxed);
+            PARKED[3].fetch_add(host.bytes, Relaxed);
+        }
+        Err(error) => {
+            PARKED[5].fetch_add(1, Relaxed);
+            tracing::error!(%error, "a parked render target could not be brought back");
+        }
+    }
+    PARKED[4].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// `VICTORY_TARGET_PARK=1` (off by default): every 5 s, targets no list asked
+/// for in 30 s and 60 frames, that nothing of ours refers to (no slot, list
+/// or twin), are moved off the card (`Evict`: contents kept in the PC's
+/// memory). [`hosted`], which every use passes, brings one back first.
+#[cfg(windows)]
+fn park_idle(all: &std::collections::BTreeSet<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TARGET_PARK").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST_MS.load(Relaxed);
+    if now < last + 5_000 || LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some(gpu) = crate::host::host() else { return };
+    // Idle ones that could not go: a twin, held by a slot or list, in a block.
+    let (mut held, mut held_b) = ([0u64; 3], [0u64; 3]);
+    for &at in all.iter() {
+        // SAFETY: as in the sweep: under the table's lock.
+        let r = unsafe { &*(at as *const Resource) };
+        if fills(&r.desc) {
+            continue;
+        }
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || !crate::host::long_ago(used, 30_000, 60) {
+            continue;
+        }
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, twin)) = made.as_ref() else { continue };
+        if host.away.load(Relaxed) || host.bytes < (1 << 20) || host.tiled.is_some() {
+            continue;
+        }
+        let why = if twin.is_some() {
+            Some(0)
+        } else if std::sync::Arc::strong_count(host) != 1 || crate::host::references(&host.texture) != 1 {
+            Some(1)
+        } else if crate::pool::placed_in_block(&host.texture) {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(i) = why {
+            held[i] += 1;
+            held_b[i] += host.bytes;
+            continue;
+        }
+        // (Asked again under the lock.)
+        if !crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60) {
+            continue;
+        }
+        let Ok(page) = host.texture.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() else { continue };
+        // SAFETY: a live resource no list of the last 30 s and 60 frames names.
+        match unsafe { gpu.device.Evict(&[Some(page)]) } {
+            Ok(()) => {
+                host.away.store(true, Relaxed);
+                PARKED[0].fetch_add(1, Relaxed);
+                PARKED[1].fetch_add(host.bytes, Relaxed);
+            }
+            Err(_) => {
+                PARKED[5].fetch_add(1, Relaxed);
+            }
+        }
+    }
+    let p: Vec<u64> = PARKED.iter().map(|a| a.load(Relaxed)).collect();
+    tracing::warn!(
+        parked = p[0],
+        parked_mb = p[1] >> 20,
+        back = p[2],
+        back_mb = p[3] >> 20,
+        back_ms = p[4] / 1000,
+        refused = p[5],
+        idle_with_twin_mb = held_b[0] >> 20,
+        idle_held_n = held[1],
+        idle_held_mb = held_b[1] >> 20,
+        idle_in_block_mb = held_b[2] >> 20,
+        "idle render targets moved off the card (VICTORY_TARGET_PARK)"
+    );
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2635,6 +2758,7 @@ pub(crate) fn let_go_idle() {
         }
     }
     target_map(&all);
+    park_idle(&all);
     drop(all);
     log_vram_stats(memory);
     if went > 0 {
@@ -2810,6 +2934,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            away: Default::default(),
         }
     }
 
@@ -2835,6 +2960,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            away: Default::default(),
         }
     }
 }
