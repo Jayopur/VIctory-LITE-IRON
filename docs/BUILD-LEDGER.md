@@ -148,6 +148,8 @@ Which unfinished part each finished part depends on. Done when: a tester's PC co
 | 5. New speed | #4, #5, #10-13, #15, #17, #23, #27, #28, #32-35, #8, #14 | none |
 | 6. Picture | #25 dropped draws, #26 shader check, #37 lighting | none |
 
+**Order set by the user 2026-12-02: stage 4, then 5, then 6, then other PCs (stages 1-3 as testers answer). Goal: 30 real FPS, without made frames, on the test laptop.** Needs at most 33 ms a frame on the card (~60 now) and on the submitting thread (~38-49 now); whether that is reachable is not known. First: the card's floor at 40% and 20% scale (floor-40, floor-20).
+
 **Scoring corrected 2026-12-02 (stage 2).** The old "~45 s in the world" was 45 log lines, one about every 5 s, and that window began in the opening scenes. New score: last 90 s by time (`STEADY`). Rescored: normal runs (fit-a1/a2/a3, wide-1, cq0-b, room-off) 12.9-13.2; heat + card fit (c1/c2/c3) 13.3/12.8/13.1 = no difference (the earlier "costs ~0.5 FPS" was wrong); heat only 12.6 (one run); compute queue 13.0/12.8 = no difference; less graphics memory (room-a/b) 12.2/12.0 = about 0.9 slower, so the cap or the smaller mirror costs speed. hooks-a/b are 13.1/13.4. Same place and same length only; a run from a save (#30) is still wanted.
 
 Waiting on testers (steel-v3 zip of 2026-12-02 18:08 UTC, SAFE button): does SAFE reach the menu and the world on the Windows 10 PC (#42) and on the Radeon 8060S Linux PC (#43)? Whole logs asked for. Stage 2 goes on meanwhile.
