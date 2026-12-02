@@ -283,9 +283,9 @@ $Tiers = [ordered]@{
   }
   'MID' = @{
     What = '6-8 GB graphics card, 16-32 GB RAM (RTX 3060 Ti / 4060 / RX 6600 class).'
-    Looks = 'Textures up to 1024 px, game drawn at 75% of 1920x1080, Series S.'
+    Looks = 'Textures up to 1024 px, game drawn at 70% of 1920x1080, Series S.'
     Profile = '4 GB VRAM / 16 GB RAM (Play-4GB-VRAM.cmd)'; Console = 'series-s'
-    Set = @{ VICTORY_TEXTURE_MAX_DIM = '1024'; VICTORY_TEXTURE_MAX_DIM_AUX = '512'; VICTORY_RENDER_SCALE = '0.75'
+    Set = @{ VICTORY_TEXTURE_MAX_DIM = '1024'; VICTORY_TEXTURE_MAX_DIM_AUX = '512'; VICTORY_RENDER_SCALE = '0.7'
       VICTORY_DISPLAY_MODE = '1920x1080'; VICTORY_POOL_MIRROR = '1277'; VICTORY_POOL_MIRROR_CARD_MB = '1024' }
   }
   'HIGH' = @{
@@ -298,7 +298,7 @@ $Tiers = [ordered]@{
 foreach ($t in $Tiers.Values) { foreach ($r in $Relief) { $t.Set[$r[1]] = $r[2] } }
 $SteelFile = Join-Path $DataDir 'steel.json'
 # Raised whenever the tiers' settings change: a saved tier is applied again.
-$TierVersion = 6
+$TierVersion = 7
 
 # The PC's graphics memory (the largest card's; nvidia-smi, else the display
 # adapters' registry entries, which hold 64-bit sizes) and RAM, in GB.

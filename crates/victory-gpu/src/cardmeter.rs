@@ -360,6 +360,19 @@ pub(crate) fn collect() {
             table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
             table.len()
         );
+        // Lists marked (a name starting with `!`: `HostList::mark`), summed
+        // by mark, whether or not they are among the largest.
+        let mut marked: std::collections::BTreeMap<String, (u64, u64)> = std::collections::BTreeMap::new();
+        for (name, (n, us)) in &table {
+            for part in name.split([':', '/']).map(str::trim).filter(|p| p.starts_with('!')) {
+                let e = marked.entry(part.to_string()).or_insert((0, 0));
+                e.0 += n;
+                e.1 += us;
+            }
+        }
+        for (mark, (n, us)) in &marked {
+            tracing::warn!("  marked: card {:6.2} ms a frame in {:5.1} lists that bind {mark}", *us as f64 / 1e3 / frames, *n as f64 / frames);
+        }
         for (name, (n, us)) in table.into_iter().take(24) {
             tracing::warn!("  card {:6.2} ms a frame in {:5.1} lists: {name}", us as f64 / 1e3 / frames, n as f64 / frames);
         }

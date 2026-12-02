@@ -54,11 +54,17 @@ $psi.EnvironmentVariables['VICTORY_GAME_EXE'] = $settings.gameExe
 $psi.EnvironmentVariables['VICTORY_CONSOLE_MODEL'] = if ($Console) { $Console } else { $settings.console }
 # The card should be idle before a run: anything else on it skews the numbers
 # (a hidden miner held 2.3 GB of it once).
-$used = & nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits 2>$null
-if ($used) {
-  $mb, $util = ($used -split ',') | ForEach-Object { [int]$_.Trim() }
-  Write-Output ("[auto-bench] card before the run: {0} MB used, {1}% busy" -f $mb, $util)
-  if ($mb -gt 300 -or $util -gt 10) { Write-Output '[auto-bench] WARNING: something else is using the card' }
+# (NVIDIA only: nvidia-smi. On AMD and Intel cards it is not there, and with
+# ErrorActionPreference Stop calling it ended the benchmark at once.)
+if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+  try {
+    $used = @(& nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits 2>$null)
+    if ($used.Count -gt 0 -and $used[0]) {
+      $mb, $util = ($used[0] -split ',') | ForEach-Object { [int]$_.Trim() }
+      Write-Output ("[auto-bench] card before the run: {0} MB used, {1}% busy" -f $mb, $util)
+      if ($mb -gt 300 -or $util -gt 10) { Write-Output '[auto-bench] WARNING: something else is using the card' }
+    }
+  } catch { Write-Output "[auto-bench] (could not read the card's use: $($_.Exception.Message))" }
 }
 # Other programs heavy on CPU right now, for the record.
 Get-Process | Where-Object { $_.CPU -and $_.ProcessName -notmatch '^(Idle|System)$' } | Sort-Object CPU -Descending | Select-Object -First 5 |

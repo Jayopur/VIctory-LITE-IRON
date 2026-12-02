@@ -1239,6 +1239,14 @@ impl State {
             };
             self.targets.push(record.resource as usize);
             crate::rtcensus::note(texture, views.len(), handles.len());
+            // Lists that draw into a target as wide as 4K are marked for the
+            // card meter: the render-target map found 3840x2160 targets used
+            // every frame with the title drawn at 1152x648 (ledger #38).
+            // SAFETY: a plain query of a live texture.
+            let wide = unsafe { texture.GetDesc() };
+            if wide.Width >= 3000 {
+                list.mark(&format!("!target {}x{}", wide.Width, wide.Height));
+            }
             crate::framegen::note_target(record.resource as usize, texture, handles.len());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -1277,6 +1285,11 @@ impl State {
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: a plain query of a live texture.
+            let wide = unsafe { texture.GetDesc() };
+            if wide.Width >= 3000 {
+                list.mark(&format!("!depth {}x{}", wide.Width, wide.Height));
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);

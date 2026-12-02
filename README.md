@@ -30,7 +30,7 @@ The launcher detects your graphics card and RAM on first start and fills in all 
 | Tier | For | What it sets |
 |---|---|---|
 | **LOW** | 4 GB graphics card or less, 16 GB RAM or less (laptops, older desktops) | Series S, textures up to 256 px, 60% of 1600x900, every load-saving feature |
-| **MID** | 6-8 GB graphics card (RTX 3060 Ti / 4060 / RX 6600 class) | Series S, textures up to 1024 px, 75% of 1920x1080, every load-saving feature |
+| **MID** | 6-8 GB graphics card (RTX 3060 Ti / 4060 / RX 6600 class) | Series S, textures up to 1024 px, 70% of 1920x1080, every load-saving feature |
 | **HIGH** | 10 GB graphics card or more and 32 GB RAM (RTX 3080 / 4070 / 5070 class) | Series X, full textures at 1920x1080, every load-saving feature |
 
 **First start:** shaders are built while you play, so expect a few minutes of low FPS and missing objects.

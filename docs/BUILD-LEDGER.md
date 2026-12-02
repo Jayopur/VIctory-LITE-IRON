@@ -54,6 +54,8 @@ layout: `Steel.cmd`, README, LICENSE at the top, everything else in `engine\`. T
 | Lock-free heat counting (a page counted once a frame without a lock) | — | (this commit) | heat cost ~7 ms -> ~3 ms of the submitting thread |
 | Card fit by heat: residency priority by heat for card copies, mirror tiles high, idle render targets low, cold copies off the card when over budget | `VICTORY_CARD_FIT=1` (off) | (this commit) | works (400 MB of idle targets lowered); **no FPS gain**: heat off 11.9/11.9, heat+fit 11.0/11.5. The card is ~95% busy on the title's own work, not short of memory |
 | Render-target map: targets by time since last use, the largest named | `VICTORY_VRAM_STATS=1` | (this commit) | 1.28 GB of targets: 880 MB used every 2 s, ~400 MB idle 30 s+; three 3840x2160 targets used every frame (see To build #38) |
+| Card meter marks: lists drawing into 4K-wide targets or depth summed (`!target` / `!depth`) | — | (this commit) | tool; settled #38 |
+| AMD tester fixes: launcher opens without nvidia-smi; benchmark runs without it; MID no longer crashes at start | — | f1586ed, (this commit) | MID crash was the pinned render scale: above 0.7 the title reads an empty table entry at start (0xc0000005, read 0x68, RVA 0xb5a5f8). Scales above 0.7 are no longer pinned; MID uses 0.7 |
 | Linux handoff pack | C:\Games\linux-handoff | — | — |
 
 ## To build (in order)
@@ -140,7 +142,10 @@ What you asked for on 2026-12-01, in your order, and where each stands.
 34. Lossless compression of what is fed to the card (GPU decompression via DirectStorage; compressed copies of cold data).
 35. Lower detail off-centre / far away (variable-rate shading where the card supports it; LOD bias by screen region).
 36. VRAM fit planner: add up render targets, textures, copies and mirror tiles each scene, and choose texture cap and render scale so it all fits under the budget.
-38. **Next card step: the 4K targets.** The render-target map found a 63 MB depth buffer and two 31 MB colour targets at 3840x2160 used every frame, though output is 1600x900 and the scene draws at 1152x648. Find which passes draw into them and their card time (card meter by pipeline). If a pass runs at 4K (UI, upscale, output), sizing it to the output could save several ms of card time.
+38. ~~The 4K targets~~ Measured 2026-12-02, ruled out: lists drawing into the 3840x2160 targets take ~0.45 ms a frame of ~61 ms (card meter marks, run wide-1). See Ruled out.
+39. ~~The game's compute queue beside drawing~~ Re-tested 2026-12-02 with frame pipelining, ruled out: 11.8 / 12.4 / 11.8 FPS (on / off / on). See Ruled out.
+40. **Next card step: find what the card waits on.** Card time is spread over ~115 kinds of lists, no hot spot, and overlap does not help: the card looks bandwidth-bound. Per-pipeline card time (`VICTORY_CARD_METER_PIPELINES=1`) for the costliest pipelines, then compare their bytes read with the card's bandwidth, to find translated shaders reading far more than they should.
+41. Re-test HIGH on a real 10 GB+ card: on the 4 GB laptop it runs out of graphics memory in the world (expected); the AMD tester also saw an early crash on HIGH, cause unknown until their log arrives.
 37. Lighting: (a) a world-space light cache, so light is remembered per area of the world, not guessed from the screen; (b) depth-based ambient occlusion for corners and contact shadows; (c) the game's own ray tracing, rebuilt every N frames at low resolution (risky on 4 GB). First step: you name the symptom (dark indoors, flat, shifts when turning, night), plus a screenshot.
 
 ## Ruled out (measured) or blocked
@@ -162,3 +167,6 @@ What you asked for on 2026-12-01, in your order, and where each stands.
 | 8 MB texture blocks (`VICTORY_POOL_BLOCK_MB=8`) | free space in blocks went up (218 -> 245 MB), not down (fit-d2) |
 | Dead render-target reclaim (`VICTORY_TARGET_SWEEP=1`) | reclaimed 0 (fit-d2) |
 | Resolution as the card lever | 0.6 -> 0.5 render scale saved only ~6 ms of card time earlier; most card time is fixed compute |
+| Shrinking the 3840x2160 targets (ledger #38) | their lists cost ~0.45 ms a frame of ~61 (card meter marks `!target` / `!depth`, run wide-1); the memory (125 MB) does not limit the card either |
+| Compute queue beside drawing (`VICTORY_COMPUTE_QUEUE=3`), re-test with pipelining | 11.8 / 12.4 / 11.8 FPS (cq3-a / cq0-b / cq3-c, Dec 2); lists stretch (card sum 60 -> 66-69 ms), frame unchanged: the card is bandwidth-bound, not idle between queues |
+| Pinning render scale above 0.7 | crashes the title at start (0.74, 0.75); now refused by the loader |

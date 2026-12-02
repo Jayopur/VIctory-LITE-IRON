@@ -7430,6 +7430,16 @@ impl HostList {
         }
     }
 
+    /// Marks the list for the card meter's split by what lists bind
+    /// (`crate::cardmeter`): `mark` is shown with its pipelines (a name
+    /// starting with `!` sorts first, so the line shows it).
+    pub(crate) fn mark(&self, mark: &str) {
+        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        if !pipelines.contains(mark) {
+            pipelines.insert(mark.to_owned());
+        }
+    }
+
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
