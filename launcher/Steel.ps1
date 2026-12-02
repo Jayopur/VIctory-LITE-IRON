@@ -1,4 +1,4 @@
-﻿<#
+<#
   VIctory LITE Steel: the launcher, redone. Same settings file and the same
   launch scripts as Launcher.ps1 (its functions are loaded with -CoreOnly);
   a new window: Play, Tuning (the measured switches, explained), Benchmarks
@@ -238,8 +238,6 @@ $Relief = @(
   @('Card steps (GPU reads done on the GPU)', 'VICTORY_CARD_STEPS', '2'),
   @('GPU-side constants (no CPU waits)', 'VICTORY_ROOT_CBV_GPU', '1'),
   @('Window reuse (no double copies)', 'VICTORY_WINDOW_REUSE', '1'),
-  @('Heat map placement (hot memory on the card, cold off it)', 'VICTORY_HEAT_PLACE', '1'),
-  @('Learned memory scores kept between sessions', 'VICTORY_HEAT_KEEP', '1'),
   @('Frame pipelining (the game prepares the next frame while the card draws)', 'VICTORY_SUBMIT_FRAMES', '2'),
   @('Deeper submission queue for pipelining', 'VICTORY_SUBMIT_DEPTH', '128'),
   @('Descriptor pass at submission (game threads do not wait)', 'VICTORY_COMING_AT_SUBMIT', '1'),
@@ -248,7 +246,9 @@ $Relief = @(
 )
 $TierKeys = @('VICTORY_TEXTURE_MAX_DIM', 'VICTORY_TEXTURE_MAX_DIM_AUX', 'VICTORY_VRAM_BUDGET_MB', 'VICTORY_RENDER_SCALE',
   'VICTORY_DISPLAY_MODE', 'VICTORY_PIN_MB', 'VICTORY_WIDE_THREADS', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_TEXTURE_STAGE_MB',
-  'VICTORY_TEXTURE_AWAY_MS', 'VICTORY_POOL_MIRROR', 'VICTORY_POOL_MIRROR_CARD_MB') + @($Relief | ForEach-Object { $_[1] })
+  'VICTORY_TEXTURE_AWAY_MS', 'VICTORY_POOL_MIRROR', 'VICTORY_POOL_MIRROR_CARD_MB',
+  # Built and working, measured as costing more than they save on a 4 GB card (2026-12-02): picking a tier turns them off.
+  'VICTORY_HEAT_PLACE', 'VICTORY_HEAT_KEEP', 'VICTORY_CARD_FIT') + @($Relief | ForEach-Object { $_[1] })
 $Tiers = [ordered]@{
   'LOW' = @{
     What = '4 GB graphics card or less, 16 GB RAM or less (laptops, older desktops). Measured on an RTX 3050 Ti laptop: ~12.5 FPS.'
@@ -275,7 +275,7 @@ $Tiers = [ordered]@{
 foreach ($t in $Tiers.Values) { foreach ($r in $Relief) { $t.Set[$r[1]] = $r[2] } }
 $SteelFile = Join-Path $DataDir 'steel.json'
 # Raised whenever the tiers' settings change: a saved tier is applied again.
-$TierVersion = 5
+$TierVersion = 6
 
 # The PC's graphics memory (the largest card's; nvidia-smi, else the display
 # adapters' registry entries, which hold 64-bit sizes) and RAM, in GB.
@@ -395,8 +395,9 @@ $Switches = @(
   @{ N = 'VICTORY_CARD_STEPS'; L = 'Card steps'; K = 'toggle'; On = '2'; Off = '0'; D = 'Reads of memory the GPU is still writing are done on the GPU, behind that work, instead of making the CPU wait.'; M = 'Measured: 6.4 -> 7.6 FPS (best so far)'; MC = 'Good' },
   @{ N = 'VICTORY_GATHER'; L = 'Gathering (Native Frame Gen Engine)'; K = 'toggle'; On = '2'; Off = ''; D = 'Each stretch of game memory gets one continuous backing; pages move into place as the game maps them, aliased ones too.'; M = 'Measured: 8.3 -> 12.5 FPS (card 99 -> 67 ms a frame)'; MC = 'Good' },  @{ N = 'VICTORY_FRAME_GEN'; L = 'Frame generation (Native Frame Gen Engine)'; K = 'toggle'; On = '1'; Off = ''; D = 'A made frame between every two real ones, the interface laid over unwarped. Adds half a frame of delay; below ~20 real FPS motion is too large to follow cleanly.'; M = 'Measured: ~24 shown from ~12 real (costs ~1 real FPS), HUD sharp, paced evenly'; MC = 'Warn' },
   @{ N = 'VICTORY_ROOT_CBV_GPU'; L = 'GPU-side constants'; K = 'toggle'; On = '1'; Off = ''; D = 'Draw constants the GPU itself wrote are read from the GPU copy, not copied by the CPU (removes the last forced waits).'; M = 'Measured: CPU waits for the GPU gone; on in every tier'; MC = 'Good' },
-  @{ N = 'VICTORY_HEAT_PLACE'; L = 'Heat map placement'; K = 'toggle'; On = '1'; Off = ''; D = 'Counts how often each piece of game memory is read and written; read-mostly memory gets a copy on the card, cold and write-mostly memory stays off it.'; M = 'On in every tier; limited by a full 4 GB card'; MC = 'Good' },
-  @{ N = 'VICTORY_HEAT_KEEP'; L = 'Keep learned scores'; K = 'toggle'; On = '1'; Off = ''; D = 'Saves those counts by content when the game closes and starts from them next time.'; M = 'On in every tier'; MC = 'Good' },
+  @{ N = 'VICTORY_HEAT_PLACE'; L = 'Heat map placement'; K = 'toggle'; On = '1'; Off = ''; D = 'Counts how often each piece of game memory is read and written; read-mostly memory gets a copy on the card, cold and write-mostly memory stays off it.'; M = 'Off: costs ~0.5 FPS on a 4 GB card, no room to place (fit-a/c runs, Dec 2)'; MC = 'Warn' },
+  @{ N = 'VICTORY_HEAT_KEEP'; L = 'Keep learned scores'; K = 'toggle'; On = '1'; Off = ''; D = 'Saves those counts by content when the game closes and starts from them next time.'; M = 'Works (~20% of pages matched next session); off with the heat map'; MC = 'Muted' },
+  @{ N = 'VICTORY_CARD_FIT'; L = 'Card fit by heat'; K = 'toggle'; On = '1'; Off = ''; D = 'Turns the heat map on and keeps the card''s memory by it: hot copies and the pool mirror get high residency priority, idle render targets and cold copies low, and cold copies leave the card when it is over budget.'; M = 'No gain on a 4 GB card: the card is busy, not short of memory'; MC = 'Warn' },
   @{ N = 'VICTORY_WINDOW_REUSE'; L = 'Window reuse'; K = 'toggle'; On = '1'; Off = ''; D = 'The same game memory is not copied twice under two names.'; M = 'Measured: +15% while the PC was paging'; MC = 'Good' },
   @{ N = 'VICTORY_COMPUTE_QUEUE'; L = 'Compute queue (0-3)'; K = 'number'; D = 'Runs the game''s compute work on a second GPU queue. 1 same order, 2 free endings, 3 GPU-side waits.'; M = 'Experimental: no gain until forced waits are gone'; MC = 'Warn' },
   @{ N = 'VICTORY_SUBMIT_FRAMES'; L = 'Frames ahead (1-2)'; K = 'number'; D = 'Lets the game prepare the next frame while the GPU draws this one (2, with a queue of 128).'; M = 'With the pool mirror: 10.8-11.9 -> 12.1-12.7 FPS'; MC = 'Good' },

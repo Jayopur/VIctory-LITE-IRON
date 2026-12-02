@@ -20,9 +20,10 @@ Measured machine unless said otherwise: RTX 3050 Ti Laptop 4 GB (PCIe 3.0 x8, re
 
 ## Where things stand (2026-12-02)
 
-~13 real fps (from ~7.5 at the start of Steel, ~11-11.9 before the mirror). The **graphics card is the
-limit** (~56-60 ms a frame, 3.5 GB used against a 2.9 GB budget); the **submitting thread** is next (~49 ms,
-overlay "SUB"). Released: steel-v2 (`gh release steel-v2`). **Not yet released:** everything from
+~12-13 real fps (from ~7.5 at the start of Steel, ~11-11.9 before the mirror). The **graphics card is the
+limit** (~59 ms a frame of the title's own work, ~95% busy; 3.6 GB used against a 3.37 GB budget, but
+2026-12-02 runs show the spill is not what slows it); the **submitting thread** is next (~38-49 ms).
+Benchmark caveat: an 8-minute run gives only ~45 s in the world, so differences under ~1 FPS are noise. Released: steel-v2 (`gh release steel-v2`). **Not yet released:** everything from
 `f3371ed` on (local commits; publish as steel-v3).
 
 ## Done
@@ -47,6 +48,11 @@ overlay "SUB"). Released: steel-v2 (`gh release steel-v2`). **Not yet released:*
 | Descriptor heap hooks (only written slots read) | `VICTORY_HEAP_HOOKS=1` | 58ab1ee | submitting thread ~68 -> ~49 ms; prep 35 ms; 13.0 fps, lows 8.5 |
 | Render-target census | `VICTORY_RT_CENSUS=1` | 4694cdb | tool |
 | 7 ms compute shader | — | (gathering) | 7.05 -> <0.24 ms |
+| Heat map switch fix: any heat switch turns the map on (it was off in every tier) | — | (this commit) | the map, placement and learned scores now run |
+| Heat scores saved when the game closes (and every minute) | `VICTORY_HEAT_KEEP` | (this commit) | file written at exit; next session matched ~300 pages by content (~20%) |
+| Lock-free heat counting (a page counted once a frame without a lock) | — | (this commit) | heat cost ~7 ms -> ~3 ms of the submitting thread |
+| Card fit by heat: residency priority by heat for card copies, mirror tiles high, idle render targets low, cold copies off the card when over budget | `VICTORY_CARD_FIT=1` (off) | (this commit) | works (400 MB of idle targets lowered); **no FPS gain**: heat off 11.9/11.9, heat+fit 11.0/11.5. The card is ~95% busy on the title's own work, not short of memory |
+| Render-target map: targets by time since last use, the largest named | `VICTORY_VRAM_STATS=1` | (this commit) | 1.28 GB of targets: 880 MB used every 2 s, ~400 MB idle 30 s+; three 3840x2160 targets used every frame (see To build #38) |
 | Linux handoff pack | C:\Games\linux-handoff | — | — |
 
 ## To build (in order)
@@ -96,6 +102,46 @@ overlay "SUB"). Released: steel-v2 (`gh release steel-v2`). **Not yet released:*
 30. Benchmarks from an open-world save (only ~74 s of 8 minutes is the world today).
 31. Tester runs on MID and HIGH PCs.
 
+## Your memory-engine spec (Dec 1), item by item
+
+What you asked for on 2026-12-01, in your order, and where each stands.
+
+| You asked | Status |
+|---|---|
+| Hijack the memory allocation path, defragment on allocation | Done: gathering (`VICTORY_GATHER=2`) |
+| Keep alias pages in a separate, non-contiguous pool | Partly: aliases stop after 2 moves and stay put (spare pool). The real alias pool is To build #16 |
+| Page heat map: a score for how often each page is read and written | Built (`heat.rs`), but **off in every tier until 2026-12-02**: the master switch `VICTORY_HEAT=1` was never set. Fixed: any heat switch now turns it on |
+| Write-through classes: read-mostly vs write-mostly, write-mostly stays in system RAM | Built (classes; new write-mostly copies stay off the card). Same switch bug, fixed |
+| Generational compaction on top | To build #16 |
+| Fuse the heat map with the game's own frame timing | Done: scores count on the title's frame clock |
+| Score pages against each other; when VRAM fills, eject the coldest first | Built two ways: placement moves cold copies off to make room (`VICTORY_HEAT_PLACE`); **card fit** (`VICTORY_CARD_FIT=1`, 2026-12-02) sets residency priority by heat and moves the coldest off whenever the card is over budget. Both work; measured no gain on the 4 GB laptop (card busy, not short of memory), so off in tiers |
+| Learn across sessions: save scores at shutdown, reload at launch, blend with fresh data | Built (matched by content hash, loaded at half weight, saved every minute). **Now also saved when the game closes** (2026-12-02). Same switch bug, fixed |
+| Tie it to the SSD pipeline | To build #20 (place streamed data by its saved class) |
+| Profile the allocator itself | To build #32 |
+| Move the hottest hooks off the CPU entirely | Partly: card steps (`VICTORY_CARD_STEPS=2`), descriptor heap hooks. More: To build #33 |
+| Decouple the two waits with frame pipelining | Done (`VICTORY_SUBMIT_FRAMES=2`) |
+| Find out exactly why the CPU can't read game memory | Done: answered (aliasing; D3D12 refuses tiles over opened heaps). See Ruled out |
+| Per-resource sync (one event per buffer and texture) | Ruled out (see below) |
+| Mapping log: every map call, address range, page tokens, timestamp | Done: `VICTORY_MAP_LOG=<file>` (`xmem.rs`) |
+| Small model reads the heat map and recent draws, predicts the next sequence, prewarms the GPU programs | To build #27. Note: 0 pipelines are being built during play now, so prewarming only helps scene-change hitches |
+| Pattern capture: draw state signatures merged into multi-draw indirect calls | To build #13 |
+| A network that learns the mapping and gets better each run; compress what is fed in | Partly: the learned scores between sessions are the "remembering" part. Learned placement: To build #24 (governor). Compression: To build #34 |
+| Lower detail where you are not looking (like foveated rendering) | To build #35 |
+| Count geometry, textures and render targets so they fit the 4 GB card exactly | To build #36 (a VRAM fit planner; the card fit pass is its first half) |
+| Losslessly compress translated textures and shaders on the SSD, loaded straight to the GPU; prepare scenes ahead | To build #34 and #27 |
+| Fix the lighting | Open. Ray-traced bounce light is off on 4 GB (saves ~40 ms); a screen-based stand-in (`ambient.rs`) fills in, so light is flat and shifts as you turn. Proposed Dec 1, none built yet (waiting on which symptom you see): To build #37 |
+| Homebrew or custom NVIDIA driver (from the AMD one) | Ruled out: Windows needs signed kernel drivers; not doable on this PC |
+
+## More to build (added 2026-12-02 from your spec)
+
+32. Profile the allocator itself: time per allocation, mapping and gathering call; where commit charge goes.
+33. Move more per-draw hooks to the GPU: compute passes that do what the submitting thread checks today.
+34. Lossless compression of what is fed to the card (GPU decompression via DirectStorage; compressed copies of cold data).
+35. Lower detail off-centre / far away (variable-rate shading where the card supports it; LOD bias by screen region).
+36. VRAM fit planner: add up render targets, textures, copies and mirror tiles each scene, and choose texture cap and render scale so it all fits under the budget.
+38. **Next card step: the 4K targets.** The render-target map found a 63 MB depth buffer and two 31 MB colour targets at 3840x2160 used every frame, though output is 1600x900 and the scene draws at 1152x648. Find which passes draw into them and their card time (card meter by pipeline). If a pass runs at 4K (UI, upscale, output), sizing it to the output could save several ms of card time.
+37. Lighting: (a) a world-space light cache, so light is remembered per area of the world, not guessed from the screen; (b) depth-based ambient occlusion for corners and contact shadows; (c) the game's own ray tracing, rebuilt every N frames at low resolution (risky on 4 GB). First step: you name the symptom (dark indoors, flat, shifts when turning, night), plus a screenshot.
+
 ## Ruled out (measured) or blocked
 
 | Item | Why |
@@ -111,3 +157,7 @@ overlay "SUB"). Released: steel-v2 (`gh release steel-v2`). **Not yet released:*
 | Title motion vectors from the render-target census | the target found is not motion (fit 0.05-0.11) |
 | Direct card reads of aliased memory (`VICTORY_PORT_HIGH`) | D3D12 refuses tile mappings into heaps over our memory; Linux only (VIctory-xmem) |
 | Card pools / copy-back-free mode as SandBar ships them | different bottleneck and fork; see above |
+| Heat map + card fit in the LOW tier | cost ~0.5 FPS, no gain on a 4 GB card (fit-a2/a3 vs fit-c2/c3, Dec 2). Off in tiers, switches kept; test on a card with room |
+| 8 MB texture blocks (`VICTORY_POOL_BLOCK_MB=8`) | free space in blocks went up (218 -> 245 MB), not down (fit-d2) |
+| Dead render-target reclaim (`VICTORY_TARGET_SWEEP=1`) | reclaimed 0 (fit-d2) |
+| Resolution as the card lever | 0.6 -> 0.5 render scale saved only ~6 ms of card time earlier; most card time is fixed compute |

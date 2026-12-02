@@ -402,6 +402,20 @@ fn prioritize(device: &ID3D12Device, object: &ID3D12Pageable) {
     }
 }
 
+/// Sets one residency priority on a heap or committed resource of the
+/// device's (`crate::heat`'s card fit, `crate::mirror`'s tiles). False if the
+/// system refused it or the device has no `ID3D12Device1`.
+pub(crate) fn set_priority(object: &impl Interface, priority: D3D12_RESIDENCY_PRIORITY) -> bool {
+    let Some(host) = host() else { return false };
+    static DEVICE1: std::sync::OnceLock<Option<ID3D12Device1>> = std::sync::OnceLock::new();
+    let Some(device1) = DEVICE1.get_or_init(|| host.device.cast::<ID3D12Device1>().ok()) else {
+        return false;
+    };
+    let Ok(pageable) = object.cast::<ID3D12Pageable>() else { return false };
+    // SAFETY: a live object of the device's and one priority for it.
+    unsafe { device1.SetResidencyPriority(1, &Some(pageable), &priority) }.is_ok()
+}
+
 /// Of [`prioritize`]: priorities set, refused, and the texels they cover.
 pub(crate) static PRIORITIZED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 

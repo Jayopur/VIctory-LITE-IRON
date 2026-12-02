@@ -246,7 +246,13 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
                 STATS[4].fetch_add(1, Relaxed);
                 return None;
             }
-            s.heaps.push(heap?);
+            let heap = heap?;
+            // The card reads these every frame: last to go to the PC's
+            // memory, after the render targets (`VICTORY_CARD_FIT`).
+            if crate::heat::fitting() {
+                crate::host::set_priority(&heap, D3D12_RESIDENCY_PRIORITY_HIGH);
+            }
+            s.heaps.push(heap);
             s.used = 0;
         }
         s.tiles[t] = Some(((s.heaps.len() - 1) as u32, s.used));
@@ -268,6 +274,11 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
     Some(crate::inplace::Placed { buffer, heap, gpu, bias })
+}
+
+/// Bytes of the card's memory the mirror's tiles have taken (heaps made).
+pub(crate) fn card_bytes() -> u64 {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.heaps.len() as u64 * CHUNK)
 }
 
 fn pool_len() -> usize {

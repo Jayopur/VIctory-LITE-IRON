@@ -100,10 +100,125 @@ fn shard(page: u64) -> &'static Mutex<HashMap<u64, Entry>> {
     &TABLE[(page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % SHARDS]
 }
 
-/// Whether the heat map is kept (`VICTORY_HEAT=1`).
+/// Whether the heat map is kept: `VICTORY_HEAT=1`, or any switch that uses
+/// it set to 1 (`VICTORY_HEAT_PLACE`, `VICTORY_HEAT_KEEP`,
+/// `VICTORY_CARD_FIT`). Until 2026-12-02 only `VICTORY_HEAT` turned it on and
+/// the Steel tiers set only the others, so placement and the scores kept
+/// between sessions did nothing in steel-v2.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        ["VICTORY_HEAT", "VICTORY_HEAT_PLACE", "VICTORY_HEAT_KEEP", "VICTORY_CARD_FIT"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
+    })
+}
+
+/// `VICTORY_CARD_FIT=1` (the heat map comes on with it): the card's memory
+/// kept by heat. Every 10 s ([`card_fit`]):
+/// - each copy in the card's memory gets a residency priority by how often
+///   the card reads it (high, normal, low), so when the process stands over
+///   the card's budget the system moves the cold ones to the PC's memory
+///   first, not the ones every frame reads;
+/// - over the budget, cold copies on the card are let go (coldest first, at
+///   most [`FIT_MB`] a pass), and come back in the PC's memory when used;
+/// - the pool mirror's tiles ([`crate::mirror`]) get high priority: the card
+///   reads them every frame.
+pub(crate) fn fitting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_CARD_FIT").is_some_and(|v| v == "1"))
+}
+
+/// The most a card fit pass lets go (MB), and the share of the budget it aims under.
+const FIT_MB: u64 = 128;
+const FIT_PERCENT: u64 = 97;
+
+/// Of [`card_fit`]: priorities set high, normal, low, refused; copies and
+/// bytes let go; passes over the budget.
+static FIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// One pass of [`fitting`].
+fn card_fit() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_NORMAL,
+    };
+    static GIVEN: std::sync::LazyLock<Mutex<HashMap<u64, u8>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    let Some(host) = crate::host::host() else { return };
+    let live: Vec<std::sync::Arc<crate::shadow::Shadow>> = {
+        let copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        copies.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    // (start, bytes, reads) of the copies in the card's own memory the map knows.
+    let mut on_card: Vec<(u64, u64, f32)> = Vec::new();
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for s in &live {
+        let (start, len, _window, card, _wc, mapped, inplace) = s.usage_kind();
+        if !card || mapped || inplace || len == 0 {
+            continue;
+        }
+        seen.insert(s.id());
+        let Some((reads, _, _)) = class_of(start, len) else { continue };
+        if !s.written() {
+            on_card.push((start, len, reads));
+        }
+        let level: u8 = if reads >= 0.3 {
+            0
+        } else if reads >= 0.05 {
+            1
+        } else {
+            2
+        };
+        if given.get(&s.id()) == Some(&level) {
+            continue;
+        }
+        let priority = [D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESIDENCY_PRIORITY_LOW][level as usize];
+        if crate::host::set_priority(&s.buffer, priority) {
+            given.insert(s.id(), level);
+            FIT[level as usize].fetch_add(1, Relaxed);
+        } else {
+            FIT[3].fetch_add(1, Relaxed);
+        }
+    }
+    given.retain(|id, _| seen.contains(id));
+    drop(given);
+    // Over the budget: the coldest copies on the card go.
+    let Some([budget, used, ..]) = host.video_memory() else { return };
+    let line = budget / 100 * FIT_PERCENT;
+    if used <= line {
+        return;
+    }
+    FIT[6].fetch_add(1, Relaxed);
+    let over = (used - line).min(FIT_MB << 20);
+    on_card.retain(|k| k.2 < 0.05);
+    on_card.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut freed = 0u64;
+    let ranges: Vec<(u64, u64)> = on_card
+        .iter()
+        .take_while(|k| {
+            let go = freed < over;
+            freed += k.1;
+            go
+        })
+        .map(|k| (k.0, k.1))
+        .collect();
+    if !ranges.is_empty() {
+        let bytes = crate::shadow::heat_retire(&ranges, true);
+        FIT[4].fetch_add(ranges.len() as u64, Relaxed);
+        FIT[5].fetch_add(bytes, Relaxed);
+    }
+}
+
+/// Saves the scores now, on this thread (the end of a run: the title is
+/// suspended and the process ends after). Nothing with the map off or
+/// `VICTORY_HEAT_KEEP=0`.
+pub fn save_at_exit() {
+    if !on() || std::env::var_os("VICTORY_HEAT_KEEP").is_some_and(|v| v == "0") {
+        return;
+    }
+    let started = std::time::Instant::now();
+    save();
+    tracing::info!(ms = started.elapsed().as_millis() as u64, "heat map: scores saved for the next session");
 }
 
 fn frame() -> u32 {
@@ -112,6 +227,30 @@ fn frame() -> u32 {
 
 /// Since the start: reads and writes counted (for the line).
 static COUNTED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Pages already counted this frame, one slot per hash of (page, read or
+/// write): the page and the frame in one word. A page counts once a frame
+/// anyway, and draws bind the same ranges thousands of times a frame (154
+/// million reads in an 8-minute run, each taking a shard's lock: ~7 ms a
+/// frame of the submitting thread, run fit-b1). With this, a repeat is one
+/// atomic load; only the first touch of a frame takes the lock. A slot
+/// another page took only costs a lock again (`touch` counts once a frame).
+const SEEN_SLOTS: usize = 1 << 16;
+static SEEN: [AtomicU64; SEEN_SLOTS] = [const { AtomicU64::new(0) }; SEEN_SLOTS];
+
+/// Whether `page` was counted already this frame (as a read or a write);
+/// marks it if not.
+#[inline]
+fn seen(page: u64, frame: u32, read: bool) -> bool {
+    let key = (page << 1) | u64::from(read);
+    let word = (key << 32) | u64::from(frame);
+    let slot = &SEEN[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize % SEEN_SLOTS];
+    if slot.load(Relaxed) == word {
+        return true;
+    }
+    slot.store(word, Relaxed);
+    false
+}
 
 /// A draw or dispatch reads `[address, address + len)` (title memory).
 pub(crate) fn gpu_read(address: u64, len: u64) {
@@ -123,7 +262,9 @@ pub(crate) fn gpu_read(address: u64, len: u64) {
     let first = address / PAGE;
     let last = ((address + len - 1) / PAGE).min(first + READ_PAGES - 1);
     for page in first..=last {
-        shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, true);
+        if !seen(page, f, true) {
+            shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, true);
+        }
     }
     COUNTED[0].fetch_add(1, Relaxed);
 }
@@ -135,7 +276,9 @@ pub(crate) fn cpu_write(page: u64) {
         return;
     }
     let f = frame();
-    shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, false);
+    if !seen(page, f, false) {
+        shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, false);
+    }
     COUNTED[1].fetch_add(1, Relaxed);
 }
 
@@ -319,6 +462,9 @@ pub(crate) fn line() {
     if placing() {
         promote();
     }
+    if fitting() {
+        card_fit();
+    }
     let place = by_place();
     let m = |b: u64| b >> 20;
     tracing::warn!(
@@ -340,6 +486,14 @@ pub(crate) fn line() {
         cold_moved_off_mb = MOVED[3].load(Relaxed) >> 20,
         reads_counted = COUNTED[0].load(Relaxed),
         writes_counted = COUNTED[1].load(Relaxed),
+        fit_high = FIT[0].load(Relaxed),
+        fit_normal = FIT[1].load(Relaxed),
+        fit_low = FIT[2].load(Relaxed),
+        fit_refused = FIT[3].load(Relaxed),
+        fit_let_go = FIT[4].load(Relaxed),
+        fit_let_go_mb = FIT[5].load(Relaxed) >> 20,
+        fit_over_passes = FIT[6].load(Relaxed),
+        mirror_tiles_mb = crate::mirror::card_bytes() >> 20,
         "heat map (VICTORY_HEAT=1): title memory draws use, by class, at this frame"
     );
 }

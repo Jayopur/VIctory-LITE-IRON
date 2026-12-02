@@ -2256,6 +2256,110 @@ fn vram_stats_on() -> bool {
 #[cfg(windows)]
 static TARGETS_SWEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The render-target map, every 15 s with `VICTORY_VRAM_STATS=1` (the card
+/// work's measurement): the textures the title draws into, uses as depth or
+/// lets shaders write (with their depth twins), by how long since a list
+/// last used them (under 2 s, under 30 s, longer), and the largest of them.
+/// With `VICTORY_CARD_FIT=1` it also acts: those unused for 30 s get low
+/// residency priority, so over the card's budget the system moves them to
+/// the PC's memory first; used again, they get back the top of high
+/// (`crate::host`'s `prioritize`). A priority on a texture placed in a heap
+/// is refused (the heap holds it) and counted.
+#[cfg(windows)]
+fn target_map(all: &std::collections::BTreeSet<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW};
+    if !vram_stats_on() && !crate::heat::fitting() {
+        return;
+    }
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST_MS.load(Relaxed);
+    if now < last + 15_000 || LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    // Priorities given (by the title resource's address): 0 high, 1 low.
+    static GIVEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, u8>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    static ACTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    let fit = crate::heat::fitting();
+    let moment = crate::host::moment();
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    // [hot, warm, cold] counts and bytes; the largest (bytes, w, h, format, flags, idle s).
+    let (mut n, mut b) = ([0u64; 3], [0u64; 3]);
+    let mut largest: Vec<(u64, u64, u32, u32, u32, u64)> = Vec::new();
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for &at in all.iter() {
+        // SAFETY: as in the sweep: under the table's lock.
+        let r = unsafe { &*(at as *const Resource) };
+        if fills(&r.desc) {
+            continue;
+        }
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, twin)) = made.as_ref() else { continue };
+        let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes));
+        let used = r.host.used.load(Relaxed);
+        let idle_s = if used == 0 { u64::MAX } else { (moment & 0xffff_ffff).saturating_sub(used & 0xffff_ffff) / 10 };
+        let class = if idle_s < 2 {
+            0
+        } else if idle_s < 30 {
+            1
+        } else {
+            2
+        };
+        n[class] += 1;
+        b[class] += bytes;
+        largest.push((bytes, r.desc.width, r.desc.height, r.desc.format, r.desc.flags, idle_s));
+        seen.insert(at);
+        if fit {
+            let want: Option<(u8, D3D12_RESIDENCY_PRIORITY)> = match class {
+                2 => Some((1, D3D12_RESIDENCY_PRIORITY_LOW)),
+                0 => Some((0, D3D12_RESIDENCY_PRIORITY(D3D12_RESIDENCY_PRIORITY_HIGH.0 | 0xFFFF))),
+                _ => None,
+            };
+            // (High is what a target starts with: only one let down is raised again.)
+            if let Some((level, priority)) = want
+                && given.get(&at).copied().unwrap_or(0) != level
+            {
+                let mut ok = crate::host::set_priority(&host.texture, priority);
+                if let Some(t) = twin {
+                    ok &= crate::host::set_priority(&t.colour.texture, priority);
+                }
+                if ok {
+                    given.insert(at, level);
+                    ACTED[usize::from(level)].fetch_add(1, Relaxed);
+                } else {
+                    ACTED[2].fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+    given.retain(|at, _| seen.contains(at));
+    drop(given);
+    largest.sort_unstable_by(|a, c| c.0.cmp(&a.0));
+    let top: Vec<String> = largest
+        .iter()
+        .take(12)
+        .map(|&(bytes, w, h, f, fl, idle)| {
+            let idle = if idle == u64::MAX { "never".to_string() } else { format!("{idle}s") };
+            format!("{}MB {w}x{h} f{f} fl{fl:#x} idle {idle}", bytes >> 20)
+        })
+        .collect();
+    tracing::warn!(
+        hot_n = n[0],
+        hot_mb = b[0] >> 20,
+        warm_n = n[1],
+        warm_mb = b[1] >> 20,
+        cold_n = n[2],
+        cold_mb = b[2] >> 20,
+        raised = ACTED[0].load(Relaxed),
+        lowered = ACTED[1].load(Relaxed),
+        refused = ACTED[2].load(Relaxed),
+        largest = %top.join("; "),
+        "render-target map (VICTORY_VRAM_STATS / VICTORY_CARD_FIT): targets, depth and written textures by time since last use (hot <2 s, warm <30 s, cold)"
+    );
+}
+
 #[cfg(windows)]
 fn log_vram_stats(memory: Option<[u64; 4]>) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2510,6 +2614,7 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
+    target_map(&all);
     drop(all);
     log_vram_stats(memory);
     if went > 0 {
