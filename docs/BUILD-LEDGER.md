@@ -23,8 +23,9 @@ Measured machine unless said otherwise: RTX 3050 Ti Laptop 4 GB (PCIe 3.0 x8, re
 ~12-13 real fps (from ~7.5 at the start of Steel, ~11-11.9 before the mirror). The **graphics card is the
 limit** (~59 ms a frame of the title's own work, ~95% busy; 3.6 GB used against a 3.37 GB budget, but
 2026-12-02 runs show the spill is not what slows it); the **submitting thread** is next (~38-49 ms).
-Benchmark caveat: an 8-minute run gives only ~45 s in the world, so differences under ~1 FPS are noise. Released: steel-v2 (`gh release steel-v2`). **Not yet released:** everything from
-`f3371ed` on (local commits; publish as steel-v3).
+Benchmark caveat: an 8-minute run gives only ~45 s in the world, so differences under ~1 FPS are noise.
+Released: **steel-v3** (2026-12-02, commit da8eb5e), the only release up; older ones taken down (tags kept). Pack
+layout: `Steel.cmd`, README, LICENSE at the top, everything else in `engine\`. The old `Launcher.cmd` is gone.
 
 ## Done
 
@@ -98,7 +99,7 @@ Benchmark caveat: an 8-minute run gives only ~45 s in the world, so differences 
 28. Shader census of the 6,646 saved shaders / per-shader variants (low priority: rewrites gained nothing).
 
 **Release and testing**
-29. Publish steel-v3 (everything since f3371ed).
+29. ~~Publish steel-v3~~ Done 2026-12-02 (release steel-v3, commit da8eb5e; older releases taken down, tags kept).
 30. Benchmarks from an open-world save (only ~74 s of 8 minutes is the world today).
 31. Tester runs on MID and HIGH PCs.
 
