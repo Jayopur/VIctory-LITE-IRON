@@ -150,3 +150,15 @@ Picture right in every screenshot since. 8-minute runs, last ~75 s in the world,
 The mirror takes ~10 ms off the card and ~15 off the CPU; with both below the frame, pipelining (which
 measured nothing before) turns that into frames. On in every Steel tier (Series X: 2199 MiB, untested).
 Copied back: ~170 MB/s of shaders' writes into title memory (not write-combined copies); to shrink next.
+
+## Arena upload (`VICTORY_ARENA_UPLOAD=1`, on in every tier)
+
+The copy census split by reservation (RTX 3050 Ti laptop, mirror on): the 16 GiB arenas of physical
+pages 106-168 MB/s in ~1,200 refreshes a second, the 1.6 GB remapped reservation 64-78 MB/s in ~200, the
+185 MiB reservation's descriptor heap (its first 38 MiB) 116-130 MB/s; its write-combined part, the one
+VIctory-SandBar's card pools take, nothing (so card pools are not built here).
+
+The arenas are taken out of the guards (as VIctory-SandBar does, GPL-3.0: the title's CPU does not write
+them): a block is copied on first sight and then only when a writer tells (`watch::forget_clean`).
+Arena refreshes 1,200/s -> 126/s (106-168 -> 5 MB/s); 12.6-13.0 fps (unchanged within noise); and a
+texture that was stale before (a character's shirt, noisy until now) is right.

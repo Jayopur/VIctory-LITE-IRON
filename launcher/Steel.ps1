@@ -242,7 +242,8 @@ $Relief = @(
   @('Learned memory scores kept between sessions', 'VICTORY_HEAT_KEEP', '1'),
   @('Frame pipelining (the game prepares the next frame while the card draws)', 'VICTORY_SUBMIT_FRAMES', '2'),
   @('Deeper submission queue for pipelining', 'VICTORY_SUBMIT_DEPTH', '128'),
-  @('Descriptor pass at submission (game threads do not wait)', 'VICTORY_COMING_AT_SUBMIT', '1')
+  @('Descriptor pass at submission (game threads do not wait)', 'VICTORY_COMING_AT_SUBMIT', '1'),
+  @('Arena refreshed from its writers (no guards there)', 'VICTORY_ARENA_UPLOAD', '1')
 )
 $TierKeys = @('VICTORY_TEXTURE_MAX_DIM', 'VICTORY_TEXTURE_MAX_DIM_AUX', 'VICTORY_VRAM_BUDGET_MB', 'VICTORY_RENDER_SCALE',
   'VICTORY_DISPLAY_MODE', 'VICTORY_PIN_MB', 'VICTORY_WIDE_THREADS', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_TEXTURE_STAGE_MB',
@@ -273,7 +274,7 @@ $Tiers = [ordered]@{
 foreach ($t in $Tiers.Values) { foreach ($r in $Relief) { $t.Set[$r[1]] = $r[2] } }
 $SteelFile = Join-Path $DataDir 'steel.json'
 # Raised whenever the tiers' settings change: a saved tier is applied again.
-$TierVersion = 3
+$TierVersion = 4
 
 # The PC's graphics memory (the largest card's; nvidia-smi, else the display
 # adapters' registry entries, which hold 64-bit sizes) and RAM, in GB.

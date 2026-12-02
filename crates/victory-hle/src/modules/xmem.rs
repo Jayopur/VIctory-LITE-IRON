@@ -180,6 +180,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && base.is_null() {
         title_reservations().insert(at as usize, size);
+        if placeholder {
+            victory_gpu::title_memory_reserved(at as usize, size);
+        }
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);

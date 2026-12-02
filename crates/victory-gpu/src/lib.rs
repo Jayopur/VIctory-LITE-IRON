@@ -25,7 +25,7 @@ pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod cardmeter;
-mod census;
+pub mod census;
 mod mirror;
 mod heat;
 mod heap;
@@ -121,6 +121,7 @@ pub fn frame_phase() -> u32 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_gathered_section, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use watch::title_memory_reserved;
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
 #[cfg(windows)]

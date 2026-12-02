@@ -1655,7 +1655,7 @@ pub(crate) static RENOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// switch (guarded blocks are opened instead, and unguarded ones are never
 /// clean there).
 fn forget_clean(g: &mut Guards, at: usize, len: usize) {
-    if !no_guards() || len == 0 {
+    if !(no_guards() || arena_upload() && in_arena(at, at.saturating_add(len))) || len == 0 {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -1690,7 +1690,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // protection; after that only a notice ([`forget_clean`]) makes it
     // written again.
     #[cfg(windows)]
-    let unguarded = no_guards() && !crate::descriptor::in_shader_heap(start, end - start);
+    let unguarded = (no_guards() || arena_upload() && in_arena(start, end)) && !crate::descriptor::in_shader_heap(start, end - start);
     #[cfg(not(windows))]
     let unguarded = false;
     // A range whose first block the guards hold already (read-only by our
@@ -2234,7 +2234,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     } else {
         WRITTEN[3].fetch_add(1, Relaxed);
         // (With no guards a notice is all there is: never passed over.)
-        if mode & 4 == 0 && !no_guards() {
+        if mode & 4 == 0 && !no_guards() && !(arena_upload() && in_arena(at, end)) {
             return;
         }
     }
@@ -4465,4 +4465,35 @@ mod many_askers_tests {
         assert!(!BITS.all(300, 700) && BITS.all(300, 511) && BITS.all(512, 700));
         assert!(!BITS.all(1 << 40, (1 << 40) + 1), "outside the address space");
     }
+}
+
+/// `VICTORY_ARENA_UPLOAD=1` (the idea of VIctory-SandBar's switch of the same
+/// name, GPL-3.0): the title's 16 GiB arenas of physical pages are not
+/// guarded; their copies are refreshed once on first sight and then only as
+/// their writers tell (DirectStorage, file reads, remaps, our landings,
+/// gathering's moves: [`forget_clean`]). Measured by SandBar on this title:
+/// its CPU never writes the arena. The copy census put ~1,200 refreshes a
+/// second there (RTX 3050 Ti laptop).
+pub(crate) fn arena_upload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_UPLOAD").is_some_and(|v| v == "1"))
+}
+
+/// The arenas: reservations of 16 GiB for physical pages.
+static ARENAS: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether `[start, end)` lies in an arena.
+fn in_arena(start: usize, end: usize) -> bool {
+    ARENAS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, n)| a <= start && end <= a + n)
+}
+
+/// The runtime reserved `[at, at + len)` for physical pages.
+pub fn title_memory_reserved(at: usize, len: usize) {
+    if len == 16 << 30 {
+        ARENAS.write().unwrap_or_else(|e| e.into_inner()).push((at, len));
+        if arena_upload() {
+            tracing::warn!(at = format_args!("{at:#x}"), "VICTORY_ARENA_UPLOAD=1: an arena of physical pages refreshed from its writers' notices, not guarded");
+        }
+    }
+    crate::census::title_memory_reserved(at, len);
 }

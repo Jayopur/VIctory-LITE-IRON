@@ -22,6 +22,8 @@ static REGIONS: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
 static VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static REST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SINCE: AtomicU64 = AtomicU64::new(0);
+/// The 185 MiB reservation's parts: bytes and refreshes of each.
+static SPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static SAID_LIST: AtomicBool = AtomicBool::new(false);
 
 /// The runtime gave the title `[at, at + len)`.
@@ -46,10 +48,23 @@ pub(crate) fn refreshed(from: usize, copied: u64) {
         if let Some(region) = r.iter_mut().find(|(s, n, _, _)| (*s..*s + *n).contains(&from)) {
             region.2 += copied;
             region.3 += 1;
+            // The 185 MiB reservation by VIctory-SandBar's split of it: the
+            // descriptor heap's 38 MiB, the write-combined 47 MiB a card pool
+            // would take, the cached 100 MiB behind.
+            if region.1 == 185 << 20 {
+                let off = from - region.0;
+                let part = if off < 38 << 20 { 0 } else if off < 85 << 20 { 1 } else { 2 };
+                SPLIT[part * 2].fetch_add(copied, Relaxed);
+                SPLIT[part * 2 + 1].fetch_add(1, Relaxed);
+            }
             drop(r);
             line();
             return;
         }
+    }
+    if reserved_refreshed(from, copied) {
+        line();
+        return;
     }
     let views = crate::inplace::cover(from, 1) != crate::inplace::Cover::None;
     let c = if views { &VIEWS } else { &REST };
@@ -84,6 +99,19 @@ fn line() {
             tracing::warn!(regions = %all.join(", "), "copy census: the title's big allocations so far");
         }
     }
+    let sp: Vec<u64> = SPLIT.iter().map(|x| x.swap(0, Relaxed)).collect();
+    if sp.iter().any(|&x| x != 0) {
+        text.push_str(&format!(
+            "(185 MiB by part: heap 38 MiB {:.1} MB/s in {:.0}/s, write-combined 47 MiB {:.1} MB/s in {:.0}/s, cached 100 MiB {:.1} MB/s in {:.0}/s); ",
+            mb(sp[0]),
+            sp[1] as f64 / secs,
+            mb(sp[2]),
+            sp[3] as f64 / secs,
+            mb(sp[4]),
+            sp[5] as f64 / secs
+        ));
+    }
+    text.push_str(&reserved_text(secs));
     let v = [VIEWS[0].swap(0, Relaxed), VIEWS[1].swap(0, Relaxed)];
     let o = [REST[0].swap(0, Relaxed), REST[1].swap(0, Relaxed)];
     tracing::warn!(
@@ -93,4 +121,43 @@ fn line() {
         mb(o[0]),
         o[1] as f64 / secs
     );
+}
+
+/// Placeholder reservations of 128 MiB or more (their pages are
+/// physical-page views): start, bytes, bytes refreshed, refreshes.
+static RESERVED: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
+
+/// The runtime reserved `[at, at + len)` for physical pages.
+pub fn title_memory_reserved(at: usize, len: usize) {
+    if !on() || len < BIG {
+        return;
+    }
+    RESERVED.lock().unwrap_or_else(|e| e.into_inner()).push((at, len, 0, 0));
+    tracing::warn!(at = format_args!("{at:#x}"), mib = len >> 20, "copy census: a reservation for physical pages");
+}
+
+/// A refresh of view memory at `from`: counted by its reservation; false if
+/// in none.
+fn reserved_refreshed(from: usize, copied: u64) -> bool {
+    let mut r = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    match r.iter_mut().find(|(s, n, _, _)| (*s..*s + *n).contains(&from)) {
+        Some(x) => {
+            x.2 += copied;
+            x.3 += 1;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The reservations' line part, reset.
+fn reserved_text(secs: f64) -> String {
+    let mut r = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text = String::new();
+    for x in r.iter_mut().filter(|x| x.2 > 0) {
+        text.push_str(&format!("views in the {} MiB reservation: {:.1} MB/s in {:.0}/s; ", x.1 >> 20, x.2 as f64 / 1e6 / secs, x.3 as f64 / secs));
+        x.2 = 0;
+        x.3 = 0;
+    }
+    text
 }
