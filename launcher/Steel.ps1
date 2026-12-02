@@ -239,38 +239,41 @@ $Relief = @(
   @('GPU-side constants (no CPU waits)', 'VICTORY_ROOT_CBV_GPU', '1'),
   @('Window reuse (no double copies)', 'VICTORY_WINDOW_REUSE', '1'),
   @('Heat map placement (hot memory on the card, cold off it)', 'VICTORY_HEAT_PLACE', '1'),
-  @('Learned memory scores kept between sessions', 'VICTORY_HEAT_KEEP', '1')
+  @('Learned memory scores kept between sessions', 'VICTORY_HEAT_KEEP', '1'),
+  @('Frame pipelining (the game prepares the next frame while the card draws)', 'VICTORY_SUBMIT_FRAMES', '2'),
+  @('Deeper submission queue for pipelining', 'VICTORY_SUBMIT_DEPTH', '128'),
+  @('Descriptor pass at submission (game threads do not wait)', 'VICTORY_COMING_AT_SUBMIT', '1')
 )
 $TierKeys = @('VICTORY_TEXTURE_MAX_DIM', 'VICTORY_TEXTURE_MAX_DIM_AUX', 'VICTORY_VRAM_BUDGET_MB', 'VICTORY_RENDER_SCALE',
   'VICTORY_DISPLAY_MODE', 'VICTORY_PIN_MB', 'VICTORY_WIDE_THREADS', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_TEXTURE_STAGE_MB',
-  'VICTORY_TEXTURE_AWAY_MS') + @($Relief | ForEach-Object { $_[1] })
+  'VICTORY_TEXTURE_AWAY_MS', 'VICTORY_POOL_MIRROR', 'VICTORY_POOL_MIRROR_CARD_MB') + @($Relief | ForEach-Object { $_[1] })
 $Tiers = [ordered]@{
   'LOW' = @{
-    What = '4 GB graphics card or less, 16 GB RAM or less (laptops, older desktops). Measured on an RTX 3050 Ti laptop: ~12 FPS.'
+    What = '4 GB graphics card or less, 16 GB RAM or less (laptops, older desktops). Measured on an RTX 3050 Ti laptop: ~12.5 FPS.'
     Looks = 'Textures up to 256 px, game drawn at 60% of 1600x900, Series S.'
     Profile = '4 GB VRAM / 16 GB RAM (Play-4GB-VRAM.cmd)'; Console = 'series-s'
     Set = @{ VICTORY_TEXTURE_MAX_DIM = '256'; VICTORY_TEXTURE_MAX_DIM_AUX = '128'; VICTORY_VRAM_BUDGET_MB = '3000'; VICTORY_RENDER_SCALE = '0.6'
       VICTORY_DISPLAY_MODE = '1600x900'; VICTORY_PIN_MB = '384'; VICTORY_WIDE_THREADS = '12'; VICTORY_TEXTURE_ROOM_PERCENT = '85'
-      VICTORY_TEXTURE_STAGE_MB = '128'; VICTORY_TEXTURE_AWAY_MS = '8000' }
+      VICTORY_TEXTURE_STAGE_MB = '128'; VICTORY_TEXTURE_AWAY_MS = '8000'; VICTORY_POOL_MIRROR = '1277' }
   }
   'MID' = @{
     What = '6-8 GB graphics card, 16-32 GB RAM (RTX 3060 Ti / 4060 / RX 6600 class).'
     Looks = 'Textures up to 1024 px, game drawn at 75% of 1920x1080, Series S.'
     Profile = '4 GB VRAM / 16 GB RAM (Play-4GB-VRAM.cmd)'; Console = 'series-s'
     Set = @{ VICTORY_TEXTURE_MAX_DIM = '1024'; VICTORY_TEXTURE_MAX_DIM_AUX = '512'; VICTORY_RENDER_SCALE = '0.75'
-      VICTORY_DISPLAY_MODE = '1920x1080' }
+      VICTORY_DISPLAY_MODE = '1920x1080'; VICTORY_POOL_MIRROR = '1277'; VICTORY_POOL_MIRROR_CARD_MB = '1024' }
   }
   'HIGH' = @{
     What = '10 GB graphics card or more, 32 GB RAM (RTX 3080 / 4070 / 5070 class).'
     Looks = 'Full textures, full resolution at 1920x1080, Series X.'
     Profile = 'Upstream high VRAM (Play-VIctory.cmd)'; Console = 'series-x'
-    Set = @{ VICTORY_DISPLAY_MODE = '1920x1080' }
+    Set = @{ VICTORY_DISPLAY_MODE = '1920x1080'; VICTORY_POOL_MIRROR = '2199'; VICTORY_POOL_MIRROR_CARD_MB = '2048' }
   }
 }
 foreach ($t in $Tiers.Values) { foreach ($r in $Relief) { $t.Set[$r[1]] = $r[2] } }
 $SteelFile = Join-Path $DataDir 'steel.json'
 # Raised whenever the tiers' settings change: a saved tier is applied again.
-$TierVersion = 2
+$TierVersion = 3
 
 # The PC's graphics memory (the largest card's; nvidia-smi, else the display
 # adapters' registry entries, which hold 64-bit sizes) and RAM, in GB.
@@ -394,7 +397,8 @@ $Switches = @(
   @{ N = 'VICTORY_HEAT_KEEP'; L = 'Keep learned scores'; K = 'toggle'; On = '1'; Off = ''; D = 'Saves those counts by content when the game closes and starts from them next time.'; M = 'On in every tier'; MC = 'Good' },
   @{ N = 'VICTORY_WINDOW_REUSE'; L = 'Window reuse'; K = 'toggle'; On = '1'; Off = ''; D = 'The same game memory is not copied twice under two names.'; M = 'Measured: +15% while the PC was paging'; MC = 'Good' },
   @{ N = 'VICTORY_COMPUTE_QUEUE'; L = 'Compute queue (0-3)'; K = 'number'; D = 'Runs the game''s compute work on a second GPU queue. 1 same order, 2 free endings, 3 GPU-side waits.'; M = 'Experimental: no gain until forced waits are gone'; MC = 'Warn' },
-  @{ N = 'VICTORY_SUBMIT_FRAMES'; L = 'Frames ahead (1-2)'; K = 'number'; D = 'Lets the CPU prepare the next frame while the GPU draws this one.'; M = 'Measured: no gain yet (7.7 vs 7.6)'; MC = 'Muted' },
+  @{ N = 'VICTORY_SUBMIT_FRAMES'; L = 'Frames ahead (1-2)'; K = 'number'; D = 'Lets the game prepare the next frame while the GPU draws this one (2, with a queue of 128).'; M = 'With the pool mirror: 10.8-11.9 -> 12.1-12.7 FPS'; MC = 'Good' },
+  @{ N = 'VICTORY_POOL_MIRROR'; L = 'Pool mirror (Native Frame Gen Engine)'; K = 'number'; D = 'The game''s big GPU pool (MiB: 1277 Series S, 2199 Series X) kept in graphics memory; only what the CPU changes is sent, once per submission.'; M = 'Measured: card 67 -> 56 ms, CPU 63 -> 46 ms a frame'; MC = 'Good' },
   @{ N = 'VICTORY_CARD_AWAKE'; L = 'Keep GPU awake'; K = 'toggle'; On = '1'; Off = '0'; D = 'A tiny endless GPU job keeps the clocks up between submissions. On a laptop it shares the power budget with the CPU.'; M = 'Worth re-testing on this laptop'; MC = 'Muted' },
   @{ N = 'VICTORY_PIN_MB'; L = 'Pin hot memory (MB)'; K = 'number'; D = 'Locks the most-used copies in RAM so they never go to disk. Takes RAM from everything else.'; M = 'Helped while paging; re-measure'; MC = 'Muted' },
   @{ N = 'VICTORY_WIDE_THREADS'; L = 'Copy threads'; K = 'number'; D = 'Threads that bring the GPU copies up to date. This CPU has 8 cores / 16 threads, shared with everything else.'; M = 'Set to 12; 8 may lose nothing'; MC = 'Muted' },

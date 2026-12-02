@@ -109,6 +109,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Placed over the pool's mirror in the card's memory (`crate::mirror`): not in
+    /// place (the card does not read title memory), though nothing is
+    /// refreshed, snapshotted or landed for it either.
+    mirrored: bool,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM
@@ -2731,8 +2735,11 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
-            // Never counted with the copies (`Shadow::placed`).
-            crate::inplace::gone(self.window, self.len);
+            // Never counted with the copies (`Shadow::placed`); a mirrored
+            // one not with what is in place either.
+            if !self.mirrored {
+                crate::inplace::gone(self.window, self.len);
+            }
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3227,9 +3234,16 @@ impl Shadow {
         self.id
     }
 
-    /// Whether it is no copy but title memory in place (`crate::inplace`).
+    /// Whether it is no copy but title memory in place (`crate::inplace`):
+    /// the card reads and writes title memory itself. Not over the pool's
+    /// mirror ([`Shadow::mirrored`]): the card reads its own memory there.
     pub(crate) fn in_place(&self) -> bool {
-        self.place.is_some()
+        self.place.is_some() && !self.mirrored
+    }
+
+    /// Whether it lies over the pool's mirror (`crate::mirror`).
+    pub(crate) fn mirrored(&self) -> bool {
+        self.mirrored
     }
 
     /// Offset of a title address from the buffer's start.
@@ -3251,6 +3265,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.mirrored = crate::mirror::is_ours(&shadow.buffer);
         shadow
     }
 
@@ -3310,6 +3325,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            mirrored: false,
         }
     }
 
@@ -3330,6 +3346,20 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // Over the pool's mirror: shaders write the card's memory. The copy
+        // is written (copies from it go on the card, constants are copied on
+        // the card); what the title's CPU reads back is copied into title
+        // memory by the card behind the lists (`crate::mirror::after`), but
+        // write-combined memory (which it does not read) keeps it on the
+        // card, as for every copy of it (`VICTORY_WC_NO_BACK`).
+        if self.mirrored {
+            self.written.store(true, Ordering::Relaxed);
+            let len = len.min(self.left(address));
+            if !(wc_no_back() && self.len >= wc_no_back_min() && self.write_combined()) {
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
+            return;
+        }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer

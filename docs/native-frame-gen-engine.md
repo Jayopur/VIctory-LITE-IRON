@@ -130,3 +130,23 @@ RTX 3050 Ti laptop, Series S, 6-minute runs:
 - the card got slower (67 -> 95 ms a frame): 264 MB more in a 4 GB card already over its budget
   (3.45 vs 3.0 GB); a lower texture budget did not bring it down. Reading the pool over PCIe was not
   what held the card back here.
+
+### Fixed: mirror copies are a kind of their own
+
+`Shadow::in_place()` ("the card reads title memory itself") is now false for copies over the mirror
+(`Shadow::mirrored`), so CPU-side buffer copies, card steps and indirect arguments take the copies' GPU
+paths; refreshes, snapshots and landings stay off for them; shaders' writes mark them written (copies and
+constants from them go on the card) and are declared for the card's copy back unless write-combined.
+`Drop` no longer takes them off the in-place count (which they never were on).
+
+Picture right in every screenshot since. 8-minute runs, last ~75 s in the world, RTX 3050 Ti laptop:
+
+| | fps | card ms | CPU preparing ms |
+|---|---|---|---|
+| baseline | 10.8 (earlier 11.9, 11.9) | 67 | 63 |
+| mirror | 11.6, 10.9 | 57, 58 | 47, 51 |
+| mirror + `COMING_AT_SUBMIT` + `SUBMIT_FRAMES=2` + `SUBMIT_DEPTH=128` | **12.7, 12.1** | **56** | **44, 48** |
+
+The mirror takes ~10 ms off the card and ~15 off the CPU; with both below the frame, pipelining (which
+measured nothing before) turns that into frames. On in every Steel tier (Series X: 2199 MiB, untested).
+Copied back: ~170 MB/s of shaders' writes into title memory (not write-combined copies); to shrink next.
