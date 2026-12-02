@@ -207,6 +207,9 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
         return None;
     }
     let host = crate::host::host()?;
+    if host.unified() {
+        return None;
+    }
     let device = &host.device;
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = state(&mut g);

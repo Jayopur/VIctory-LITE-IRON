@@ -296,9 +296,19 @@ $Tiers = [ordered]@{
   }
 }
 foreach ($t in $Tiers.Values) { foreach ($r in $Relief) { $t.Set[$r[1]] = $r[2] } }
+# Every feature of ours that moves the title's memory, changes its code or
+# reorders its work is off: for PCs where a tier does not start.
+$Tiers['SAFE'] = @{
+  What = 'If the game does not start: turns off every feature we have only tested on one PC. Slower.'
+  Looks = 'Textures up to 256 px, game drawn at 60% of 1600x900, Series S.'
+  Profile = '4 GB VRAM / 16 GB RAM (Play-4GB-VRAM.cmd)'; Console = 'series-s'
+  Set = @{ VICTORY_TEXTURE_MAX_DIM = '256'; VICTORY_TEXTURE_MAX_DIM_AUX = '128'; VICTORY_RENDER_SCALE = '0.6'; VICTORY_DISPLAY_MODE = '1600x900'
+    VICTORY_CARD_STEPS = '0'; VICTORY_GATHER = '0'; VICTORY_ROOT_CBV_GPU = '0'; VICTORY_WINDOW_REUSE = '0'; VICTORY_SUBMIT_FRAMES = '1'
+    VICTORY_COMING_AT_SUBMIT = '0'; VICTORY_ARENA_UPLOAD = '0'; VICTORY_HEAP_HOOKS = '0'; VICTORY_POOL_MIRROR = '0' }
+}
 $SteelFile = Join-Path $DataDir 'steel.json'
 # Raised whenever the tiers' settings change: a saved tier is applied again.
-$TierVersion = 7
+$TierVersion = 8
 
 # The PC's graphics memory (the largest card's; nvidia-smi, else the display
 # adapters' registry entries, which hold 64-bit sizes) and RAM, in GB.
@@ -366,7 +376,7 @@ function Show-Tier([string]$t) {
   }
   if ($t -and $Tiers.Contains($t)) {
     $tierWhat.Text = $Tiers[$t].What
-    $tierSet.Text = "Set for you: $($Tiers[$t].Looks)`r`nOn: " + (($Relief | ForEach-Object { $_[0] }) -join '; ') + '.'
+    $tierSet.Text = "Set for you: $($Tiers[$t].Looks)`r`n" + $(if ($t -eq 'SAFE') { 'Off: gathering, pool mirror, arena upload, heap hooks, card steps, frames ahead.' } else { 'On: ' + (($Relief | ForEach-Object { $_[0] }) -join '; ') + '.' })
   } else {
     $tierWhat.Text = 'Pick the tier that matches this PC.'
     $tierSet.Text = ''

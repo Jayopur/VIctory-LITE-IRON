@@ -135,6 +135,21 @@ What you asked for on 2026-12-01, in your order, and where each stands.
 | Fix the lighting | Open. Ray-traced bounce light is off on 4 GB (saves ~40 ms); a screen-based stand-in (`ambient.rs`) fills in, so light is flat and shifts as you turn. Proposed Dec 1, none built yet (waiting on which symptom you see): To build #37 |
 | Homebrew or custom NVIDIA driver (from the AMD one) | Ruled out: Windows needs signed kernel drivers; not doable on this PC |
 
+## Finish plan (2026-12-02): no new features until stage 1 and 2 are done
+
+Which unfinished part each finished part depends on. Done when: a tester's PC confirms it, not only the laptop.
+
+| Stage | Build | Finished parts that need it |
+|---|---|---|
+| 1. Starts everywhere | #42 the Windows 10 crash; #43 shared-RAM chips; #31 tester runs | everything |
+| 2. Can be measured | #30 benchmark from a save (45 s in the world today, so under ~1 FPS is noise); #36 memory planner | every on/off decision; tiers |
+| 3. Controls itself | #24 governor (turns off what does not pay on this PC); #7 resolution governor; #3 eviction that really gets under budget | heat map, card fit, frame generation, tiers |
+| 4. Completes what is built | #16 alias pool, #18 leftover commit (gathering); #6 smarter copy-back, #19 Series X mirror (pool mirror); #9 write capture (arena upload, heap hooks); #20 streamed data placed by score (heat map); #21 real motion vectors (frame generation) | the part in brackets |
+| 5. New speed | #4, #5, #10-13, #15, #17, #23, #27, #28, #32-35, #8, #14 | none |
+| 6. Picture | #25 dropped draws, #26 shader check, #37 lighting | none |
+
+Built 2026-12-02: SAFE tier; shared-RAM chips detected (`VICTORY_UNIFIED`: no pool mirror or card copies for title buffers); start report in the log. All five settings started for 100 s on the laptop. Not confirmed on a shared-RAM chip or Windows 10.
+Memory runs (room-a/off/b, mirror 64 MB + 2500 MB cap): 10.6 / 11.3 / 10.4 FPS at 3238 / 3573 / 3218 MB: less memory used, not faster; two things were changed at once and the cap was not reached, so it does not settle whether spill slows the card.
 ## More to build (added 2026-12-02 from your spec)
 
 32. Profile the allocator itself: time per allocation, mapping and gathering call; where commit charge goes.
@@ -145,6 +160,8 @@ What you asked for on 2026-12-01, in your order, and where each stands.
 38. ~~The 4K targets~~ Measured 2026-12-02, ruled out: lists drawing into the 3840x2160 targets take ~0.45 ms a frame of ~61 ms (card meter marks, run wide-1). See Ruled out.
 39. ~~The game's compute queue beside drawing~~ Re-tested 2026-12-02 with frame pipelining, ruled out: 11.8 / 12.4 / 11.8 FPS (on / off / on). See Ruled out.
 40. Measured 2026-12-02 (pipes-1): time by pipeline is flat. Of 64.5 ms: the top 3 take 7.2 ms, the top 10 14.2, the top 48 32.8, over ~1,040 pipelines; the costliest (compute 8bbcbda6008eaa37) 3.3 ms. Fixing one shader cannot bring a big gain. Still open: bytes read per pipeline, and a run really under the memory budget. Was: **find what the card waits on.** Card time is spread over ~115 kinds of lists, no hot spot, and overlap did not help. Per-pipeline card time (`VICTORY_CARD_METER_PIPELINES=1`) for the costliest pipelines, then compare their bytes read with the card's bandwidth, to find translated shaders reading far more than they should.
+42. Start-up crash +0xb5a5f8 (Windows 10 tester, every tier; D3D12Core.dll by hand did not help): cause unknown. Waiting for their run with heap hooks, arena upload, pool mirror and gathering off.
+43. Graphics chips that share the PC's RAM (tester: Radeon 8060S, 27 GB, Linux/Proton, LOW): shared memory 9,448 MB of a 5,978 MB budget, texture uploads wait, exits. No such chip is detected in victory-gpu (no UMA check found), and the tiers pick by graphics memory only. To build: detect it, turn off copies that only move data between RAM and card memory (pool mirror first), count both budgets as one.
 41. Re-test HIGH on a real 10 GB+ card: on the 4 GB laptop it runs out of graphics memory in the world (expected); the AMD tester also saw an early crash on HIGH, cause unknown until their log arrives.
 37. Lighting: (a) a world-space light cache, so light is remembered per area of the world, not guessed from the screen; (b) depth-based ambient occlusion for corners and contact shadows; (c) the game's own ray tracing, rebuilt every N frames at low resolution (risky on 4 GB). First step: you name the symptom (dark indoors, flat, shifts when turning, night), plus a screenshot.
 

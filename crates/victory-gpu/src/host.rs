@@ -1231,6 +1231,27 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // Said in every log (a tester's log then shows what it ran on): the
+        // graphics chip, the Direct3D file in use, the shader model.
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+            let name = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map_or_else(String::new, |d| {
+                String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string()
+            });
+            let wide: Vec<u16> = "D3D12Core.dll\0".encode_utf16().collect();
+            let module = GetModuleHandleW(wide.as_ptr());
+            let mut path = [0u16; 512];
+            let len = if module.is_null() { 0 } else { GetModuleFileNameW(module, path.as_mut_ptr(), 512) as usize };
+            let core = String::from_utf16_lossy(&path[..len.min(512)]);
+            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+            let asked = device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            );
+            let model = if asked.is_ok() { model.HighestShaderModel.0 } else { 0 };
+            tracing::warn!(graphics = name, direct3d = core, shader_model = format_args!("{model:#x}"), "start report (shader model must be 0x66 or more)");
+        }
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -4518,6 +4539,30 @@ impl Host {
                 && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
             tracing::info!(mesh, "host mesh shader support");
             mesh
+        })
+    }
+
+    /// Whether the graphics chip has no memory of its own (it shares the
+    /// PC's RAM): a copy "on the card" then only takes the same RAM twice.
+    /// `VICTORY_UNIFIED=0`/`1` says it instead of asking; logged once.
+    pub(crate) fn unified(&self) -> bool {
+        static UNIFIED: OnceLock<bool> = OnceLock::new();
+        *UNIFIED.get_or_init(|| {
+            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+            // SAFETY: writes `arch` of the given size.
+            let asked = unsafe {
+                self.device
+                    .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut arch).cast(), size_of_val(&arch) as u32)
+                    .is_ok()
+            };
+            let found = asked && arch.UMA.as_bool();
+            let unified = match std::env::var("VICTORY_UNIFIED").ok().as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => found,
+            };
+            tracing::warn!(found, unified, "graphics memory shared with the PC's RAM (VICTORY_UNIFIED): with it, no pool mirror and no card copies");
+            unified
         })
     }
 
