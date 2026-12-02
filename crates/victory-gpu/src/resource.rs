@@ -2287,6 +2287,10 @@ fn target_map(all: &std::collections::BTreeSet<usize>) {
     let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
     // [hot, warm, cold] counts and bytes; the largest (bytes, w, h, format, flags, idle s).
     let (mut n, mut b) = ([0u64; 3], [0u64; 3]);
+    // Where the title itself put them (start, end): targets it placed over
+    // one another share memory on the console. Sizes are ours, so a guide.
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    let (mut placed_n, mut placed_b) = (0u64, 0u64);
     let mut largest: Vec<(u64, u64, u32, u32, u32, u64)> = Vec::new();
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for &at in all.iter() {
@@ -2309,6 +2313,12 @@ fn target_map(all: &std::collections::BTreeSet<usize>) {
         };
         n[class] += 1;
         b[class] += bytes;
+        let data = r.data() as u64;
+        if data != 0 {
+            placed_n += 1;
+            placed_b += host.bytes;
+            spans.push((data, data + host.bytes));
+        }
         largest.push((bytes, r.desc.width, r.desc.height, r.desc.format, r.desc.flags, idle_s));
         seen.insert(at);
         if fit {
@@ -2336,6 +2346,12 @@ fn target_map(all: &std::collections::BTreeSet<usize>) {
     }
     given.retain(|at, _| seen.contains(at));
     drop(given);
+    spans.sort_unstable();
+    let (mut union_b, mut reach) = (0u64, 0u64);
+    for &(a, e) in &spans {
+        union_b += e.saturating_sub(a.max(reach));
+        reach = reach.max(e);
+    }
     largest.sort_unstable_by(|a, c| c.0.cmp(&a.0));
     let top: Vec<String> = largest
         .iter()
@@ -2352,6 +2368,10 @@ fn target_map(all: &std::collections::BTreeSet<usize>) {
         warm_mb = b[1] >> 20,
         cold_n = n[2],
         cold_mb = b[2] >> 20,
+        placed_n,
+        placed_mb = placed_b >> 20,
+        placed_own_memory_mb = union_b >> 20,
+        shared_by_title_mb = (placed_b - union_b.min(placed_b)) >> 20,
         raised = ACTED[0].load(Relaxed),
         lowered = ACTED[1].load(Relaxed),
         refused = ACTED[2].load(Relaxed),
