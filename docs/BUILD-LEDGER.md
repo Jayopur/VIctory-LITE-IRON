@@ -148,6 +148,10 @@ Which unfinished part each finished part depends on. Done when: a tester's PC co
 | 5. New speed | #4, #5, #10-13, #15, #17, #23, #27, #28, #32-35, #8, #14 | none |
 | 6. Picture | #25 dropped draws, #26 shader check, #37 lighting | none |
 
+**Scoring corrected 2026-12-02 (stage 2).** The old "~45 s in the world" was 45 log lines, one about every 5 s, and that window began in the opening scenes. New score: last 90 s by time (`STEADY`). Rescored: normal runs (fit-a1/a2/a3, wide-1, cq0-b, room-off) 12.9-13.2; heat + card fit (c1/c2/c3) 13.3/12.8/13.1 = no difference (the earlier "costs ~0.5 FPS" was wrong); heat only 12.6 (one run); compute queue 13.0/12.8 = no difference; less graphics memory (room-a/b) 12.2/12.0 = about 0.9 slower, so the cap or the smaller mirror costs speed. hooks-a/b are 13.1/13.4. Same place and same length only; a run from a save (#30) is still wanted.
+
+Waiting on testers (steel-v3 zip of 2026-12-02 18:08 UTC, SAFE button): does SAFE reach the menu and the world on the Windows 10 PC (#42) and on the Radeon 8060S Linux PC (#43)? Whole logs asked for. Stage 2 goes on meanwhile.
+
 Built 2026-12-02: SAFE tier; shared-RAM chips detected (`VICTORY_UNIFIED`: no pool mirror or card copies for title buffers); start report in the log. All five settings started for 100 s on the laptop. Not confirmed on a shared-RAM chip or Windows 10.
 Memory runs (room-a/off/b, mirror 64 MB + 2500 MB cap): 10.6 / 11.3 / 10.4 FPS at 3238 / 3573 / 3218 MB: less memory used, not faster; two things were changed at once and the cap was not reached, so it does not settle whether spill slows the card.
 ## More to build (added 2026-12-02 from your spec)

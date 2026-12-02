@@ -66,10 +66,23 @@ $r = [ordered]@{
   switches = $Switches; note = $note
 }
 Write-Output ''
-Write-Output ("=== benchmark: {0} ({1} s from {2}s after the world loaded) ===" -f $Label, $r.seconds, $Skip)
+Write-Output ("=== benchmark: {0} ({1} log lines from {2}s after the world loaded) ===" -f $Label, $r.seconds, $Skip)
 Write-Output ("FPS median {0}  (worst 10%: {1}, best 10%: {2})   frame {3} ms   seconds under 3 FPS: {4}" -f $r.fps_median, $r.fps_p10, $r.fps_p90, $r.ms_median, $r.slow_seconds)
 Write-Output ("CPU preparing {0} ms (asking {1}, lists' steps {2}, card copies {3})   copied {4} MB/frame" -f $r.prep_ms, $r.ask_ms, $r.lists_ms, $r.card_ms, $r.copy_mb)
 Write-Output ("GPU {0} ms   copy-back {1} ms   draws {2} (dropped {3})   VRAM {4} MB, shared {5} MB" -f $r.gpu_ms, $r.back_ms, $r.draws, $r.dropped, $r.vram_mb, $r.shared_mb)
+# The steady score: the last 90 seconds, by time. (The log has a line about
+# every 5 s: "seconds" above are lines, and that window starts in the opening
+# scenes. Normal runs of one build agree within ~0.3 FPS on this score.)
+$endT = $rows[$rows.Count - 1].t; $fr = 0.0; $sec = 0.0
+for ($i = 1; $i -lt $rows.Count; $i++) {
+  if ($rows[$i].t -gt $endT.AddSeconds(-90) -and $rows[$i].draws -gt $MinDraws) { $d = ($rows[$i].t - $rows[$i - 1].t).TotalSeconds; $sec += $d; $fr += $d * $rows[$i].fps }
+}
+$steady = if ($sec -ge 45) { [math]::Round($fr / $sec, 1) } else { $null }
+$len = [int]($endT - $rows[0].t).TotalSeconds
+if ($null -ne $steady) { Write-Output ("STEADY {0} FPS over the last {1:N0} s (compare only runs of about the same length: this one {2} s)" -f $steady, $sec, $len) }
+else { Write-Output 'STEADY: not enough play at the end of this run to score' }
+[pscustomobject][ordered]@{ when = $r.when; label = $Label; steady_fps = $steady; length_s = $len; switches = $Switches } |
+  Export-Csv -LiteralPath (Join-Path (Split-Path -Parent $Log) 'bench-steady.csv') -Append -NoTypeInformation -Encoding UTF8
 if ($note) { Write-Output "note: $note" }
 $csv = Join-Path (Split-Path -Parent $Log) 'bench-history.csv'
 [pscustomobject]$r | Export-Csv -LiteralPath $csv -Append -NoTypeInformation -Encoding UTF8
