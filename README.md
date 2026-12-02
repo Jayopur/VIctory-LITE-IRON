@@ -31,6 +31,7 @@ The launcher detects your graphics card and RAM on first start and fills in all 
 |---|---|---|
 | **LOW** | 4 GB graphics card or less, 16 GB RAM or less (laptops, older desktops) | Series S, textures up to 256 px, 60% of 1600x900, every load-saving feature |
 | **MID** | 6-8 GB graphics card (RTX 3060 Ti / 4060 / RX 6600 class) | Series S, textures up to 1024 px, 70% of 1920x1080, every load-saving feature |
+| **SAFE** | If the game doesn't start on another tier | Turns off the main features only tested on our own PC; slower |
 | **HIGH** | 10 GB graphics card or more and 32 GB RAM (RTX 3080 / 4070 / 5070 class) | Series X, full textures at 1920x1080, every load-saving feature |
 
 **First start:** shaders are built while you play, so expect a few minutes of low FPS and missing objects.
@@ -114,7 +115,7 @@ card, CPU and RAM in an issue.
 | Symptom | Fix |
 |---|---|
 | Only eyes and mouth draw, the rest is missing | Your graphics card lacks mesh shaders, or Windows picked the integrated GPU: set `engine\victory.exe` to High Performance in Windows Graphics Settings, update drivers |
-| Crash at start on **Windows 10** (log says `root signature flags c00`) | Windows 10's own Direct3D is too old. PLAY offers Microsoft's newer file: say Yes. By hand: put `D3D12Core.dll` (x64, from [Microsoft.Direct3D.D3D12 1.614.1](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.614.1)) in `engine\D3D12\` |
+| Crash at start on **Windows 10** (log says `root signature flags c00`) | Not solved yet. Windows 10's own Direct3D may be too old: PLAY offers Microsoft's newer file, but it did not help one tester. Try **SAFE**, and post your log. By hand: put `D3D12Core.dll` (x64, from [Microsoft.Direct3D.D3D12 1.614.1](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.614.1)) in `engine\D3D12\` |
 | Crash with `0x8007000E` | Out of memory: let Windows manage the pagefile on an SSD and close other programs |
 | Black screen for minutes on first start | Shaders compiling: wait, or run Tools, Precompile shaders |
 
