@@ -11,7 +11,7 @@ if /i "%~1"=="8gb" (
   if not defined VICTORY_SEND_SPARE_MB set "VICTORY_SEND_SPARE_MB=16"
 )
 
-rem VICTORY_GAME_EXE (set by Launcher.cmd, or by hand) names the title executable
+rem VICTORY_GAME_EXE (set by Steel.cmd, or by hand) names the title executable
 rem directly; its folder becomes VICTORY_GAME_DIR and the search below is skipped.
 if defined VICTORY_GAME_EXE goto :have_game_exe
 
@@ -239,4 +239,4 @@ for /d %%D in ("%~dp0..\GTA6*" "%~dp0..\GTA6-Game\GTA6*") do (
     goto :eof
   )
 )
-goto :eof
+goto :eof

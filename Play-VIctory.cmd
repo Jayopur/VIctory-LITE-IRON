@@ -6,7 +6,7 @@ if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
   echo Usage: Play-VIctory.cmd pareto-residency 1>&2
   exit /b 2
 )
-rem VICTORY_GAME_EXE (set by Launcher.cmd, or by hand) names the title executable directly.
+rem VICTORY_GAME_EXE (set by Steel.cmd, or by hand) names the title executable directly.
 if defined VICTORY_GAME_EXE set "VICTORY_GAME_EXE=%VICTORY_GAME_EXE:"=%"
 if defined VICTORY_GAME_EXE for %%F in ("%VICTORY_GAME_EXE%") do set "VICTORY_GAME_DIR=%%~dpF."
 rem The folder Play-4GB-VRAM.cmd saved, if it asked for one.

@@ -8,7 +8,7 @@
   script it ran to %LOCALAPPDATA%\VIctory\last-launch.cmd, so a run can be
   repeated or shared without the GUI.
 
-  Start it with Launcher.cmd in the repository root.
+  Its functions are used by Steel.ps1 (Steel.cmd), the one launcher.
   -DryRun prints the script for the saved settings instead of opening the window.
   -SettingsFile <path> uses another settings file (for testing).
   -Snapshot <file.png> renders the window to a PNG and closes it (for testing).
@@ -22,7 +22,7 @@ $Repo     = Split-Path -Parent $PSScriptRoot
 $DataDir  = Join-Path $env:LOCALAPPDATA 'VIctory'
 $Settings = if ($SettingsFile) { $SettingsFile } else { Join-Path $DataDir 'launcher.json' }
 $LastRun  = Join-Path $DataDir 'last-launch.cmd'
-# A build from source (target\release), else the release zip's (victory.exe beside Launcher.cmd).
+# A build from source (target\release), else the release zip's (victory.exe in the engine folder, beside launcher).
 $DefaultRunner = Join-Path $Repo 'target\release\victory.exe'
 if (-not (Test-Path -LiteralPath $DefaultRunner) -and (Test-Path -LiteralPath (Join-Path $Repo 'victory.exe'))) {
   $DefaultRunner = Join-Path $Repo 'victory.exe'

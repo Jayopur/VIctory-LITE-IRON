@@ -201,25 +201,28 @@ $exeBrowse = New-Btn 'Browse'
 $runnerBox = New-Field $state.runner
 $runnerBrowse = New-Btn 'Browse'
 $buildButton = New-Btn 'Build'
-$gameCard = New-Card 'GAME' 132
-Add-Stack $gameCard @((New-Row 'Game executable' $exeBox @($exeBrowse)), (New-Row 'victory.exe' $runnerBox @($runnerBrowse, $buildButton)))
+$gameCard = New-Card 'STEP 1 - YOUR GAME FILE (game_scarlett_master.exe from your own dump)' 92
+Add-Stack $gameCard @((New-Row 'Game executable' $exeBox @($exeBrowse)))
+# The runner, console, profile and action: set by the tier and the release
+# folder; on the Tools page for those who build or test.
+$runnerCard = New-Card 'ADVANCED - VICTORY.EXE (the one beside Steel.cmd is used; change only if you build your own)' 92
+Add-Stack $runnerCard @((New-Row 'victory.exe' $runnerBox @($runnerBrowse, $buildButton)))
 
 $consoleBox = New-Pick $Consoles $state.console
 $profileBox = New-Pick @($Profiles.Keys) $state.profile
 $actionBox = New-Pick $Actions $state.action
 $argsBox = New-Field $state.titleArgs
-$modeCard = New-Card 'MODE' 204
+$modeCard = New-Card 'ADVANCED - MODE (the tier sets console and profile for you)' 204
 Add-Stack $modeCard @((New-Row 'Console' $consoleBox), (New-Row 'Profile' $profileBox), (New-Row 'Action' $actionBox), (New-Row 'Title arguments' $argsBox))
 
-$launchCard = New-Card 'LAUNCH' 120
+$launchCard = New-Card 'STEP 3 - PLAY' 120
 $playButton = New-Btn 'PLAY' $Pal.Accent 220
 $playButton.Height = 52; $playButton.Font = $F.Big; $playButton.FlatAppearance.BorderColor = $Pal.Accent
 $playButton.Location = New-Object System.Drawing.Point(16, 44)
 $captureButton = New-Btn 'Capture frame now'
-$captureButton.Location = New-Object System.Drawing.Point(252, 56)
-$launchHint = New-Lbl 'Opens the game in its own console window.' $F.Small $Pal.Muted
-$launchHint.Location = New-Object System.Drawing.Point(420, 64)
-$launchCard.Controls.AddRange([System.Windows.Forms.Control[]]@($playButton, $captureButton, $launchHint))
+$launchHint = New-Lbl 'Opens the game in its own window. The first start builds shaders for a few minutes: low FPS and missing objects until then.' $F.Small $Pal.Muted
+$launchHint.Location = New-Object System.Drawing.Point(252, 52); $launchHint.MaximumSize = New-Object System.Drawing.Size(600, 0)
+$launchCard.Controls.AddRange([System.Windows.Forms.Control[]]@($playButton, $launchHint))
 
 $checkCard = New-Card 'SYSTEM CHECK' 186
 $checkText = New-Lbl '' $F.Base $Pal.Text
@@ -302,7 +305,7 @@ function Get-SuggestedTier($hw) {
   return 'LOW'
 }
 
-$tierCard = New-Card 'YOUR MACHINE - PICK ONE, EVERYTHING ELSE IS FILLED IN FOR YOU' 236
+$tierCard = New-Card 'STEP 2 - YOUR MACHINE (picked for you on first start; everything else is filled in)' 236
 $tierButtons = @{}
 $tx = 16
 foreach ($t in $Tiers.Keys) {
@@ -353,7 +356,7 @@ function Set-Tier([string]$t) {
   Say "$t settings applied: profile, console and $($tier.Set.Count) switches. Your other overrides are kept." $Pal.Good
 }
 
-Add-Stack $play @($tierCard, (New-Gap), $gameCard, (New-Gap), $modeCard, (New-Gap), $launchCard, (New-Gap), $checkCard)
+Add-Stack $play @($gameCard, (New-Gap), $tierCard, (New-Gap), $launchCard, (New-Gap), $checkCard)
 
 # What else is using the card and the PC: anything else on the card skews
 # every frame (a hidden miner held 2.3 GB of it once).
@@ -510,14 +513,14 @@ $tDocs = New-Btn 'System map (docs)'
 $tCopy = New-Btn 'Copy launch script'
 $flow = New-Object System.Windows.Forms.FlowLayoutPanel
 $flow.Location = New-Object System.Drawing.Point(16, 44); $flow.Size = New-Object System.Drawing.Size(900, 76); $flow.BackColor = $Pal.Card
-$flow.Controls.AddRange([System.Windows.Forms.Control[]]@($tShaders, $tInspect, $tConfig, $tSettings, $tLogs, $tDocs, $tCopy))
+$flow.Controls.AddRange([System.Windows.Forms.Control[]]@($tShaders, $tInspect, $tConfig, $tSettings, $tLogs, $tDocs, $tCopy, $captureButton))
 $toolCard.Controls.Add($flow)
 $previewCard = New-Card 'LAUNCH SCRIPT PREVIEW' 400
 $preview = New-Object System.Windows.Forms.TextBox
 $preview.Multiline = $true; $preview.ReadOnly = $true; $preview.ScrollBars = 'Both'; $preview.WordWrap = $false
 $preview.Dock = 'Fill'; $preview.Font = $F.Mono; $preview.BackColor = $Pal.Field; $preview.ForeColor = $Pal.Text; $preview.BorderStyle = 'None'
 $previewCard.Controls.Add($preview); $preview.BringToFront()
-Add-Stack $tools @($toolCard, (New-Gap), $previewCard)
+Add-Stack $tools @($toolCard, (New-Gap), $runnerCard, (New-Gap), $modeCard, (New-Gap), $previewCard)
 
 # ---------------------------------------------------------------------------
 # Behaviour
@@ -586,13 +589,13 @@ function Update-Preview {
     $r = New-LaunchScript $state
     if ($r.Problems) {
       $preview.Text = ($r.Problems | ForEach-Object { "PROBLEM: $_" }) -join "`r`n"
-      $playButton.Enabled = $false; $playButton.BackColor = $Pal.Edge
+      $script:playProblem = $r.Problems[0]; $playButton.BackColor = $Pal.Edge
       Say $r.Problems[0] $Pal.Bad
     } else {
       $preview.Text = $r.Script
-      $playButton.Enabled = $true; $playButton.BackColor = $Pal.Accent
+      $script:playProblem = $null; $playButton.BackColor = $Pal.Accent
     }
-  } catch { Say $_.Exception.Message $Pal.Bad; $playButton.Enabled = $false }
+  } catch { Say $_.Exception.Message $Pal.Bad; $script:playProblem = $_.Exception.Message }
 }
 
 function Start-Tool([int]$action) {
@@ -621,8 +624,16 @@ $buildButton.Add_Click({
   Say 'Build started in a new window.' $Pal.Good
 })
 $playButton.Add_Click({
+  # No game file yet: ask for it here instead of failing.
+  if (-not $exeBox.Text.Trim() -or -not (Test-Path -LiteralPath $exeBox.Text.Trim())) {
+    $d = New-Object System.Windows.Forms.OpenFileDialog
+    $d.Title = 'Choose your game executable (game_scarlett_master.exe from your own dump)'
+    $d.Filter = 'Game executable (*.exe)|*.exe|All files (*.*)|*.*'
+    if ($d.ShowDialog($form) -ne 'OK') { Say 'Pick your game executable first (Step 1).' $Pal.Warn; return }
+    $exeBox.Text = $d.FileName
+  }
   Update-Preview
-  if (-not $playButton.Enabled) { return }
+  if ($script:playProblem) { Say $script:playProblem $Pal.Bad; return }
   Sync-State
   $s2 = [ordered]@{}; foreach ($k in $state.Keys) { $s2[$k] = $state[$k] }
   $s2.action = $Actions[0]
