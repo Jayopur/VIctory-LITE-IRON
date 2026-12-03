@@ -3928,6 +3928,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    crate::moves::note(crate::moves::Kind::Wait, why as u32, us);
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
@@ -9630,6 +9631,7 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         crate::moves::presented();
+        crate::server::presented();
         crate::cardmeter::collect();
         #[cfg(feature = "diagnostics")]
         {

@@ -1726,6 +1726,7 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
+        crate::server::job(p);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.

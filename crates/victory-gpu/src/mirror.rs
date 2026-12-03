@@ -663,6 +663,7 @@ pub(crate) fn after(device: &ID3D12Device, queue: &ID3D12CommandQueue, written: 
             _ => joined.push((a, b)),
         }
     }
+    joined.iter().for_each(|&(a, b)| crate::server::copied_back(a, b));
     let windows = s.windows.clone();
     let Some(slot) = take_slot(device, s, 0) else { return };
     let mut copied = 0u64;

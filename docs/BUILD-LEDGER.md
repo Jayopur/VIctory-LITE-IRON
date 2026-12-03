@@ -221,6 +221,13 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 - Re-test ram-1 with Discord and Chrome's window closed (power still 35 W; Armoury Crate not switched, needs the user at the laptop; Windows plan Turbo, Armoury's saved AC mode 3, meaning not known): STEADY 10.5 FPS (300 s; 10.0, 10.5, 10.2 before: no difference beyond noise unless listed otherwise).
 - qBittorrent had used 11,476 s of CPU and was running in deep-1.
 
+**Smart server, first step: watch only (`VICTORY_SERVER=watch`, off; facts of each shader in `VICTORY_SERVER_FACTS=<file>`), 2026-12-03 (server-1, 480 s).** `server.rs`. Sees whether the CPU used a copied-back pool page by taking it out of the working set and asking later (no faults, no guards).
+- Of 6.5 million page samples 95.3% were not used by the CPU before the next copy back. A page rule (not used 3 times) would leave out 93.7% and be wrong in 0.17% of all; the rule by shader 70.1% and 0.46%. 406 jobs, 67 never used. Own thread 1.6 ms a frame. 13.3 FPS, picture normal in one screenshot.
+- Not seen: uses through another address of the same memory, uses by the card from title memory, memory outside the pool. Only a use before the next copy is counted.
+- FPS gain of leaving copies out: not known. The old no-copy-back runs noback-a/b (POOL_MIRROR_BACK=0, picture broken, 0 copied back) showed no gain; see bench-history.csv.
+- Acting needs care: a CPU write to a page whose copy was left out would send old bytes over the card's, and a wrong guess hands the title old data.
+- Recorder's relay waits now noted (code; not re-recorded).
+
 **Movement recorder and perfect-future test (#27, first two steps; `VICTORY_MOVES=<file>`, off), 2026-12-03.** `moves.rs`, `scripts/moves.mjs` (node). Records pages read / rewritten / written by the card, copies, file writes, card waits, and every dispatch with its constants, inputs and outputs. One minute (run moves-1, 453 frames, the opening boat cutscene, not free play):
 - Pages read a frame 20,203: "as last frame" misses 2,468; "as any of the last 3 frames" misses 210 (1.0%), 2,932 uncalled for. CPU rewrites are hard: 393 a frame, the last-3 guess misses 149.
 - Repeated compute (#44): 21.7% of dispatches are asked the same as a frame before, but by card time only 1.29 of the 20.6 ms the log names (the dearest, 3.84 ms, never); loose test 0.60, strict 0.00. Limits: one scene; about a quarter of the card's 75 ms is covered; signatures hold addresses and all constants, so equal outcomes can be missed; draws' unordered writes and clears not seen. Verdict: skipping unchanged compute is worth at most ~1-2 ms of these; #44 goes down the list.

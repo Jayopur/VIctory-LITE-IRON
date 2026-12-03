@@ -3365,6 +3365,7 @@ impl Shadow {
         if self.mirrored {
             self.written.store(true, Ordering::Relaxed);
             let len = len.min(self.left(address));
+            crate::server::writes(address as usize, len as usize);
             if crate::mirror::back() && !(wc_no_back() && self.len >= wc_no_back_min() && self.write_combined()) {
                 list.defer_gpu_write(self, address as usize, len as usize);
             }
