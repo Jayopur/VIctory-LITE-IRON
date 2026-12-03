@@ -153,7 +153,7 @@ Which unfinished part each finished part depends on. Done when: a tester's PC co
 - **The "crushes the goal" plan (2026-12-02 11:37, user said Yes).** 1 write hooks for every region: only the descriptor heap is built (#9 is the rest). 2 prepare ahead (#10), 3 parallel preparation (#11), 4 fewer driver calls and replay (#12, #13), 5 room on the card (#5, #3, #6): none built. Its estimates (17-18 FPS after 1-4, 20-24 after 5) are guesses, and 5 assumed memory room is what the card lacks.
 - **The "SSD" plan (2026-12-01 16:02, the user's own):** map the resource manager fully, translate all textures and shaders ahead, compress losslessly, load from the SSD to the card, prepare scenes ahead (#34, #27, #20).
 - 44. **Skip compute whose inputs did not change** (2026-12-01 02:14, user liked it; was not in this list). Fingerprint a pass's inputs; same as last frame: keep its output. Cuts card work itself.
-- 45. **Slow passes run every 2nd-4th frame** (plan-30fps S7; was not listed). Cuts card work itself.
+- 45. REJECTED BY THE USER. ~~Slow passes run every 2nd-4th frame~~ (plan-30fps S7; was not listed). Cuts card work itself.
 - 46. **DLSS upscaling in place of the game's** (plan-30fps S8; was not listed; user must supply the SDK files).
 - 47. **The game's own quality settings, found by reverse engineering** (plan-30fps S10; user asked 2026-11-30 20:58; was not listed).
 - 48. Memory market that prices every MB on the card (2026-12-01 02:14; part of #36).
@@ -196,6 +196,8 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 **Step 1 of the five-step plan, 2026-12-02.** Copying left with the heap hooks off-loaded: the 1,647 MiB area 88 MB/s (246 refreshes/s, about 7 MB a frame), 1,162 MiB area 4, pool 0.1. The title's memcpy/memmove/memset and single stores caught by the existing switches (`VICTORY_COPY_BESIDE=1` + `VICTORY_STORE_BESIDE=1`): 13.1 FPS (13.2-13.4 without), same 88 MB/s: no gain, off. The submitting thread's listed stages add up to about 32 ms here, the card ~60, the frame ~73-75: the card and the gap between the two come first. Next: parts together (both-1: 40% scale + every second frame).
 
 **Parts together (both-1, 2026-12-02):** 40% scale + 15 compute shaders every second frame: 15.8 FPS, card ~46 ms (13.2-13.4 and ~60 normally; 14.9 scale alone; 13.7 half rate alone; one run each): the gains add. Picture: blocky silhouettes, specks along the far shore; cause not separated yet, so not kept. Next: pictures of normal, scale only, half rate only (pic-normal, pic-scale, pic-half).
+
+**REJECTED BY THE USER 2026-12-02: lower resolution (40% scale) and half-rate effects.** Never part of the plan; not to be proposed or used as speed gains. `VICTORY_EVERY_OTHER` removed. #45 is closed for the same reason. The figures above stay only as a record. LOW stays at 60%.
 
 Waiting on testers (steel-v3 zip of 2026-12-02 18:08 UTC, SAFE button): does SAFE reach the menu and the world on the Windows 10 PC (#42) and on the Radeon 8060S Linux PC (#43)? Whole logs asked for. Stage 2 goes on meanwhile.
 
