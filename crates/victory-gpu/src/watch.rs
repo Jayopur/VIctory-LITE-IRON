@@ -1124,6 +1124,7 @@ fn placeholder(block: usize) -> bool {
 pub fn title_memory_allocated(at: usize, len: usize) {
     crate::census::allocated(at, len);
     crate::mirror::allocated(at, len);
+    crate::tags::allocated(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -4510,6 +4511,7 @@ pub fn title_memory_reserved(at: usize, len: usize) {
         }
     }
     crate::census::title_memory_reserved(at, len);
+    crate::tags::allocated(at, len);
 }
 
 // Descriptor heap hooks (`crate::heap_hooks`, from VIctory-SandBar, GPL-3.0):

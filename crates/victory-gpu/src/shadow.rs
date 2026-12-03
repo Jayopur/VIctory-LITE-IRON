@@ -3352,6 +3352,7 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        crate::heat::card_write(address, len.min(self.left(address)));
         // Over the pool's mirror: shaders write the card's memory. The copy
         // is written (copies from it go on the card, constants are copied on
         // the card); what the title's CPU reads back is copied into title
@@ -3420,6 +3421,7 @@ impl Shadow {
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
         self.usage[3].fetch_add(len as u64, Ordering::Relaxed);
+        crate::heat::card_write(address as u64, len as u64);
         if self.place.is_some() {
             return;
         }

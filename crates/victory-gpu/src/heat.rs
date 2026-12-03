@@ -10,6 +10,9 @@
 //! - **CPU writes:** the refresh copies a page again when the title wrote it
 //!   since the copy last took it ([`crate::shadow`]'s `copy_stale`): one
 //!   write for that page, the first time in a frame.
+//! - **The card's writes:** ranges shaders are declared to write
+//!   (`Shadow::gpu_writes`, `crate::picked`). Until 2026-12-03 these were not
+//!   counted, and what shaders only write looked cold.
 //!
 //! Each count is a moving average of "touched in this frame" (0 to 1),
 //! decayed per frame ([`DECAY`]: half-life ~23 frames), worked out lazily
@@ -31,7 +34,7 @@ const PAGE: u64 = 64 << 10;
 /// Per frame, what a page's averages keep of the frame before.
 const DECAY: f32 = 0.97;
 /// Pages of one read counted, from its start.
-const READ_PAGES: u64 = 32;
+const READ_PAGES: u64 = 64;
 /// Shards of the table (by page), so recording threads seldom meet.
 const SHARDS: usize = 64;
 
@@ -40,11 +43,14 @@ struct Entry {
     /// Moving averages of "read by the GPU this frame" and "written by the CPU".
     reads: f32,
     writes: f32,
+    /// And of "a shader was declared to write it this frame".
+    gpu: f32,
     /// The frame the averages are as of.
     at: u32,
     /// The last frame each was counted in (once a frame).
     read_frame: u32,
     write_frame: u32,
+    gpu_frame: u32,
     /// Loaded from an earlier session ([`load`]): the hash its bytes had
     /// then, until [`verify`] has compared it with what they are now (0: not
     /// loaded, or checked).
@@ -57,19 +63,36 @@ impl Entry {
         let k = DECAY.powi(frame.saturating_sub(self.at).min(4096) as i32);
         (self.reads * k, self.writes * k)
     }
-    fn touch(&mut self, frame: u32, read: bool) {
+    /// The average of the card's own writes brought to `frame`.
+    fn card_writes(&self, frame: u32) -> f32 {
+        self.gpu * DECAY.powi(frame.saturating_sub(self.at).min(4096) as i32)
+    }
+    fn class(&self, frame: u32) -> Class {
         let (r, w) = self.decayed(frame);
-        (self.reads, self.writes, self.at) = (r, w, frame);
-        if read {
-            if self.read_frame != frame {
-                self.read_frame = frame;
-                self.reads += 1.0 - DECAY;
-            }
-        } else if self.write_frame != frame {
-            self.write_frame = frame;
-            self.writes += 1.0 - DECAY;
+        classify_all(r, w, self.card_writes(frame))
+    }
+    fn touch(&mut self, frame: u32, what: Touch) {
+        let g = self.card_writes(frame);
+        let (r, w) = self.decayed(frame);
+        (self.reads, self.writes, self.gpu, self.at) = (r, w, g, frame);
+        let (average, last) = match what {
+            Touch::Read => (&mut self.reads, &mut self.read_frame),
+            Touch::Write => (&mut self.writes, &mut self.write_frame),
+            Touch::CardWrite => (&mut self.gpu, &mut self.gpu_frame),
+        };
+        if *last != frame {
+            *last = frame;
+            *average += 1.0 - DECAY;
         }
     }
+}
+
+/// What a page was used for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Touch {
+    Read,
+    Write,
+    CardWrite,
 }
 
 /// What a page or range is, by its averages.
@@ -79,6 +102,13 @@ pub(crate) enum Class {
     ReadMostly,
     Mixed,
     Cold,
+    /// Shaders write it: it stays where it is written.
+    CardWritten,
+}
+
+/// The class with the card's own writes counted ([`classify`] without).
+pub(crate) fn classify_all(reads: f32, writes: f32, card: f32) -> Class {
+    if card >= 0.05 { Class::CardWritten } else { classify(reads, writes) }
 }
 
 pub(crate) fn classify(reads: f32, writes: f32) -> Class {
@@ -108,7 +138,7 @@ fn shard(page: u64) -> &'static Mutex<HashMap<u64, Entry>> {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        ["VICTORY_HEAT", "VICTORY_HEAT_PLACE", "VICTORY_HEAT_KEEP", "VICTORY_CARD_FIT"]
+        ["VICTORY_HEAT", "VICTORY_HEAT_PLACE", "VICTORY_HEAT_KEEP", "VICTORY_CARD_FIT", "VICTORY_TAGS", "VICTORY_ROUTER"]
             .iter()
             .any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
     })
@@ -218,6 +248,7 @@ pub fn save_at_exit() {
     }
     let started = std::time::Instant::now();
     save();
+    crate::tags::save();
     tracing::info!(ms = started.elapsed().as_millis() as u64, "heat map: scores saved for the next session");
 }
 
@@ -241,8 +272,8 @@ static SEEN: [AtomicU64; SEEN_SLOTS] = [const { AtomicU64::new(0) }; SEEN_SLOTS]
 /// Whether `page` was counted already this frame (as a read or a write);
 /// marks it if not.
 #[inline]
-fn seen(page: u64, frame: u32, read: bool) -> bool {
-    let key = (page << 1) | u64::from(read);
+fn seen(page: u64, frame: u32, what: Touch) -> bool {
+    let key = (page << 2) | what as u64;
     let word = (key << 32) | u64::from(frame);
     let slot = &SEEN[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize % SEEN_SLOTS];
     if slot.load(Relaxed) == word {
@@ -262,8 +293,8 @@ pub(crate) fn gpu_read(address: u64, len: u64) {
     let first = address / PAGE;
     let last = ((address + len - 1) / PAGE).min(first + READ_PAGES - 1);
     for page in first..=last {
-        if !seen(page, f, true) {
-            shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, true);
+        if !seen(page, f, Touch::Read) {
+            shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, Touch::Read);
         }
     }
     COUNTED[0].fetch_add(1, Relaxed);
@@ -276,10 +307,25 @@ pub(crate) fn cpu_write(page: u64) {
         return;
     }
     let f = frame();
-    if !seen(page, f, false) {
-        shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, false);
+    if !seen(page, f, Touch::Write) {
+        shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, Touch::Write);
     }
     COUNTED[1].fetch_add(1, Relaxed);
+}
+
+/// Shaders are declared to write `[address, address + len)`.
+pub(crate) fn card_write(address: u64, len: u64) {
+    if !on() || len == 0 {
+        return;
+    }
+    let f = frame();
+    let first = address / PAGE;
+    let last = ((address + len - 1) / PAGE).min(first + READ_PAGES - 1);
+    for page in first..=last {
+        if !seen(page, f, Touch::CardWrite) {
+            shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, Touch::CardWrite);
+        }
+    }
 }
 
 /// The averages of `[address, address + len)`: the most-read page's reads
@@ -290,14 +336,14 @@ pub(crate) fn class_of(address: u64, len: u64) -> Option<(f32, f32, Class)> {
         return None;
     }
     let f = frame();
-    let (mut r, mut w, mut any) = (0f32, 0f32, false);
+    let (mut r, mut w, mut g, mut any) = (0f32, 0f32, 0f32, false);
     for page in address / PAGE..=(address + len - 1) / PAGE {
         if let Some(e) = shard(page).lock().unwrap_or_else(|e| e.into_inner()).get(&page) {
             let (pr, pw) = e.decayed(f);
-            (r, w, any) = (r.max(pr), w.max(pw), true);
+            (r, w, g, any) = (r.max(pr), w.max(pw), g.max(e.card_writes(f)), true);
         }
     }
-    any.then(|| (r, w, classify(r, w)))
+    any.then(|| (r.max(g), w, classify_all(r, w, g)))
 }
 
 /// `VICTORY_HEAT_PLACE=1` (with the map on): the card's memory goes by heat.
@@ -310,10 +356,16 @@ pub(crate) fn placing() -> bool {
     *ON.get_or_init(|| on() && std::env::var_os("VICTORY_HEAT_PLACE").is_some_and(|v| v == "1"))
 }
 
+/// The class of `[address, address + len)`: what this session saw, else what
+/// the tag file says of it (`crate::tags`, `VICTORY_ROUTER=1`).
+fn known(address: u64, len: u64) -> Option<Class> {
+    class_of(address, len).map(|k| k.2).or_else(|| crate::tags::routed(address, len))
+}
+
 /// A new copy of `[address, address + len)` is kept off the card: the map
 /// says it is rewritten most frames or hardly read.
 pub(crate) fn keeps_off_card(address: u64, len: u64) -> bool {
-    placing() && matches!(class_of(address, len), Some((_, _, Class::WriteMostly | Class::Cold)))
+    placing() && matches!(known(address, len), Some(Class::WriteMostly | Class::Cold))
 }
 
 /// `VICTORY_HEAT_WINDOWS_MB=<n>` (with placement on; 0, the default: none):
@@ -334,7 +386,7 @@ pub(crate) fn windows_aside() -> u64 {
 /// Whether a new window of `[address, address + len)` may take memory set
 /// aside ([`windows_aside`]): with none set aside, as ever.
 pub(crate) fn window_may(address: u64, len: u64) -> bool {
-    windows_aside() == 0 || matches!(class_of(address, len), Some((_, _, Class::ReadMostly)))
+    windows_aside() == 0 || known(address, len) == Some(Class::ReadMostly)
 }
 
 /// The most a pass moves (MB), and the share of the card's budget it may fill.
@@ -442,14 +494,15 @@ static COPIES: Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = Mutex::new(V
 /// A copy was made (`crate::usage::registered`).
 pub(crate) fn track(shadow: &std::sync::Arc<crate::shadow::Shadow>) {
     if on() {
+        crate::tags::born(shadow);
         COPIES.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(shadow));
     }
 }
 
 /// By class, the bytes of live copies (each classed by its hottest pages)
 /// that lie in the card's memory and in the PC's; in place ones apart.
-fn by_place() -> [[u64; 2]; 4] {
-    let mut out = [[0u64; 2]; 4];
+fn by_place() -> [[u64; 2]; 5] {
+    let mut out = [[0u64; 2]; 5];
     let live: Vec<std::sync::Arc<crate::shadow::Shadow>> = {
         let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
         copies.retain(|w| w.strong_count() > 0);
@@ -468,7 +521,7 @@ fn by_place() -> [[u64; 2]; 4] {
 }
 
 /// Why placement can or cannot move a copy, by page (`VICTORY_HEAT_WHY=1`):
-/// [read-mostly, write-mostly, mixed, cold or unknown] MB of live copies'
+/// [write-mostly, read-mostly, mixed, cold or unknown, card-written] MB of live copies'
 /// pages, for copies on the card shaders write, on the card and not written
 /// by shaders, in RAM shaders write, in RAM not written by shaders. Whole
 /// copies are classed by their hottest page elsewhere; here each page counts
@@ -482,7 +535,7 @@ fn why() {
         let copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
         copies.iter().filter_map(std::sync::Weak::upgrade).collect()
     };
-    let (mut mb, mut copies) = ([[0u64; 4]; 4], [0u64; 4]);
+    let (mut mb, mut copies) = ([[0u64; 5]; 4], [0u64; 4]);
     for s in &live {
         let (start, len, _w, card, _wc, mapped, inplace) = s.usage_kind();
         if inplace || len == 0 {
@@ -492,15 +545,7 @@ fn why() {
         copies[side] += 1;
         for page in start / PAGE..=(start + len - 1) / PAGE {
             let part = (start + len).min((page + 1) * PAGE) - start.max(page * PAGE);
-            let class = shard(page).lock().unwrap_or_else(|e| e.into_inner()).get(&page).map_or(3, |e| {
-                let (r, w) = e.decayed(f);
-                match classify(r, w) {
-                    Class::ReadMostly => 0,
-                    Class::WriteMostly => 1,
-                    Class::Mixed => 2,
-                    Class::Cold => 3,
-                }
-            });
+            let class = shard(page).lock().unwrap_or_else(|e| e.into_inner()).get(&page).map_or(Class::Cold as usize, |e| e.class(f) as usize);
             mb[side][class] += part;
         }
     }
@@ -514,7 +559,7 @@ fn why() {
         copies = ?copies,
         room_for_buffers_mb = buffers >> 20,
         room_for_windows_mb = windows >> 20,
-        "heat map, by page: MB of [read-mostly, write-mostly, mixed, cold] (VICTORY_HEAT_WHY)"
+        "heat map, by page: MB of [write-mostly, read-mostly, mixed, cold, card-written] (VICTORY_HEAT_WHY)"
     );
 }
 /// The summary, every 10 s: pages and MB by class, and pages let go (cold
@@ -530,16 +575,15 @@ pub(crate) fn line() {
         return;
     }
     let f = frame();
-    let mut by = [0u64; 4];
+    let mut by = [0u64; 5];
     let mut dropped = 0u64;
     for s in TABLE.iter() {
         let mut map = s.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, e| {
-            let (r, w) = e.decayed(f);
-            let class = classify(r, w);
+            let class = e.class(f);
             by[class as usize] += 1;
             // Cold for a long while: forgotten (it comes back if touched).
-            let keep = !(class == Class::Cold && f.saturating_sub(e.read_frame.max(e.write_frame)) > 600);
+            let keep = !(class == Class::Cold && f.saturating_sub(e.read_frame.max(e.write_frame).max(e.gpu_frame)) > 600);
             dropped += u64::from(!keep);
             keep
         });
@@ -553,6 +597,7 @@ pub(crate) fn line() {
         card_fit();
     }
     why();
+    crate::tags::pass();
     let place = by_place();
     let m = |b: u64| b >> 20;
     tracing::warn!(
@@ -560,6 +605,9 @@ pub(crate) fn line() {
         read_mostly_mb = mb(by[Class::ReadMostly as usize]),
         mixed_mb = mb(by[Class::Mixed as usize]),
         cold_mb = mb(by[Class::Cold as usize]),
+        card_written_mb = mb(by[Class::CardWritten as usize]),
+        card_written_in_vram_mb = m(place[Class::CardWritten as usize][0]),
+        card_written_in_ram_mb = m(place[Class::CardWritten as usize][1]),
         pages_dropped = dropped,
         matched_by_content = verified,
         hashed_pages = forgotten,
@@ -602,14 +650,24 @@ mod tests {
     fn a_page_touched_every_frame_heats_up_and_cools_once_left() {
         let mut e = Entry::default();
         for f in 1..200 {
-            e.touch(f, true);
-            e.touch(f, true); // twice a frame counts once
+            e.touch(f, Touch::Read);
+            e.touch(f, Touch::Read); // twice a frame counts once
         }
         let (r, w) = e.decayed(199);
         assert!(r > 0.95 && w == 0.0, "{r} {w}");
         assert_eq!(classify(r, w), Class::ReadMostly);
         let (r, _) = e.decayed(199 + 200);
         assert!(r < 0.01, "{r}");
+    }
+
+    #[test]
+    fn what_shaders_write_is_not_cold() {
+        let mut e = Entry::default();
+        for f in 1..50 {
+            e.touch(f, Touch::CardWrite);
+        }
+        assert_eq!(e.class(49), Class::CardWritten);
+        assert_eq!(e.class(49 + 300), Class::Cold);
     }
 }
 
@@ -620,7 +678,7 @@ mod tests {
 
 /// The file the scores are kept in, for this game build: the executable's
 /// size and time (`VICTORY_GAME_EXE`), so another build starts afresh.
-fn store_path() -> Option<std::path::PathBuf> {
+pub(crate) fn store_path() -> Option<std::path::PathBuf> {
     let exe = std::env::var_os("VICTORY_GAME_EXE")?;
     let meta = std::fs::metadata(&exe).ok()?;
     let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
@@ -716,7 +774,8 @@ fn save() {
         let map = s.lock().unwrap_or_else(|e| e.into_inner());
         for (&p, e) in map.iter() {
             let (r, w) = e.decayed(f);
-            if classify(r, w) != Class::Cold {
+            // (What shaders write has other bytes every time: no content to match.)
+            if !matches!(e.class(f), Class::Cold | Class::CardWritten) {
                 pages.push((p, r, w));
             }
         }

@@ -164,7 +164,7 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 | Part (as agreed) | State |
 |---|---|
 | Census of how each copy is used | Built. Of copy traffic, 90% is data the CPU writes and the card reads |
-| Allocation-time router with a tag file kept between runs | **Not built, and was never in this ledger** |
+| Allocation-time router with a tag file kept between runs | Built 2026-12-03, off; hints right 41-62% where known, most pieces not known; router not run in the game |
 | Gathering; aliases in their own pool | Gathering built; real alias pool not (#16) |
 | Heat map on the game's frame clock, saved between runs | Built, off |
 | Read-mostly data on the card | **Not working:** run fit-c1 moved 0 copies to the card; copies classed read-mostly: 114 MB on the card, 1,262 MB in RAM |
@@ -202,6 +202,14 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 **Where the frame goes at normal quality (meter-1, 2026-12-02), 13.1 FPS, ~75 ms:** card busy ~97% (idle 1-3 ms, so preparing ahead alone can win back about that); title's lists ~61 ms; the pool mirror's own lists, now timed: sends ~0.9 ms, copy-back ~3.0 ms (~18 MB a frame, 242 MB/s). About 8-10 ms of busy card time is still not timed (between lists, or Windows moving memory: not known). Next: smarter copy-back (#6, at most ~3 ms), then the untimed part.
 
 **Card gaps (gaps-1, 2026-12-02):** ~10 ms a frame between timed lists: about 5 gaps over 0.5 ms make up ~6.5 ms, most of them before the mirror's sends; ~120 short ones ~2.3 ms. **Mirror lists folded into the submission's send (`VICTORY_MIRROR_FOLD=1`, off):** 13.1 FPS (13.1-13.4 without), gaps 10.3 -> 9.5 ms, picture clean at one moment, no errors: no gain. So the separate sends were not the cause of the long gaps. Not known yet: whether the card waits there for the submitting thread, for mappings, or for Windows moving memory.
+
+**Memory system: card writes counted, tag file, router (2026-12-03).** Heat map counts what shaders write. Tag file `VICTORY_TAGS=1` (listens only) and router `VICTORY_ROUTER=1` (tags steer placement; needs `VICTORY_HEAT_PLACE=1`) built, both off. STEADY: tags-1 13.4, tags-2 13.1, tags-off 13.1: no cost seen, no gain. **Tags do not predict yet:** in tags-2, of 4,981 copies judged the file knew 164 by place (101 right, 62%) and 767 by size (316 right, 41%). One earlier run was learned and a key needs two sightings, so "known" is low partly for that; but 3,272 new keys were added to 4,277, so most places do not come back. Router NOT run in the game: the hints are not good enough. Other agreed keys (file + offset streamed from, shaders that read it, content) not tried here.
+
+**What sits where, by page (tags-2):** RAM, not shader-written: 1,098 MB read-mostly, 556 cold. On the card in copies shaders write: 281 MB cold, 116 card-written, 23 read-mostly; on the card, other copies: 103 MB cold. So 384 MB of card pages look unused, inside copies that can only move whole. Cold = no counted use: copies, some reads picked by index and ranges past 4 MB are not all counted, so it is a guide. No room for buffers or windows (0 MB).
+
+**Tiles of one buffer in both memories: works (RTX 3050 Ti, test `one_buffer_with_tiles_in_both_memories`, run by hand).** A reserved buffer with one 64 KiB tile in the card's memory and one in the PC's (custom heap, all three CPU page kinds), read and written right; a tile moved to the card with the buffer staying; a shader read and wrote it right. So placement BY PAGE is possible on Windows. Not built in the game; AMD, Intel and cost of moving not tested. **#50 Next: placement by page: cold tiles of card copies to the PC's memory, hottest read-mostly pages into the room.** Gain not known.
+
+**Pool mirror for the 1,647 MiB area:** not extended. It is a reservation of physical-page views (remapped, aliased, not openable whole), which `mirror::placed` refuses; refreshes there are ~7 MB a frame, and the card is the limit. #50 comes first.
 
 Waiting on testers (steel-v3 zip of 2026-12-02 18:08 UTC, SAFE button): does SAFE reach the menu and the world on the Windows 10 PC (#42) and on the Radeon 8060S Linux PC (#43)? Whole logs asked for. Stage 2 goes on meanwhile.
 

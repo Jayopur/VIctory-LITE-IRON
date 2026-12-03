@@ -2034,4 +2034,67 @@ pub(crate) mod tests {
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
+
+    /// Tiles of one buffer in the card's memory and in the PC's, moved from
+    /// one to the other while the buffer stays: on the real card, by hand
+    /// (`--ignored`). What a placement by page needs.
+    #[test]
+    #[ignore = "needs a card"]
+    fn one_buffer_with_tiles_in_both_memories() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation and calls on objects of the test's own.
+        unsafe {
+            use windows::Win32::Graphics::Dxgi::*;
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).unwrap();
+            let about = adapter.GetDesc1().unwrap();
+            eprintln!("tiles: on {}", String::from_utf16_lossy(&about.Description).trim_end_matches(' '));
+            D3D12CreateDevice(&adapter, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let mut rig = Rig::new(&device).unwrap();
+            let k = K64 as u64;
+            let heap = |properties: D3D12_HEAP_PROPERTIES, size: u64| {
+                let mut h: Option<ID3D12Heap> = None;
+                device.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: size, Properties: properties, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut h).map(|_| h.unwrap())
+            };
+            let card = heap(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, 64 * k).unwrap();
+            let kinds = [("write-back", D3D12_CPU_PAGE_PROPERTY_WRITE_BACK), ("write-combined", D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE), ("not CPU visible", D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)];
+            for (name, page) in kinds {
+                let pc = match heap(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: page, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() }, 64 * k) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("tiles: PC heap, {name}: refused {e:?}");
+                        continue;
+                    }
+                };
+                let mut buffer: Option<ID3D12Resource> = None;
+                device.CreateReservedResource(&buffer_desc(2 * k, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer).unwrap();
+                let buffer = buffer.unwrap();
+                let map = |rig: &Rig, tile: u32, to: &ID3D12Heap, at: u32| {
+                    rig.queue.UpdateTileMappings(&buffer, 1, Some(&D3D12_TILED_RESOURCE_COORDINATE { X: tile, ..Default::default() }), Some(&D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }), to, 1, Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&at), Some(&1u32), D3D12_TILE_MAPPING_FLAG_NONE);
+                };
+                map(&rig, 0, &card, 0);
+                map(&rig, 1, &pc, 3);
+                let bytes: Vec<u8> = (0..2 * K64).map(|i| (i * 7 + i / 251) as u8).collect();
+                let stored = rig.store(&buffer, 0, &bytes);
+                let read = rig.fetch(&buffer, 0, 2 * K64);
+                let right = read.as_ref().is_ok_and(|r| *r == bytes);
+                // The PC's tile moved to the card, its bytes copied first.
+                let mut other: Option<ID3D12Resource> = None;
+                device.CreateReservedResource(&buffer_desc(k, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut other).unwrap();
+                let other = other.unwrap();
+                rig.queue.UpdateTileMappings(&other, 1, Some(&D3D12_TILED_RESOURCE_COORDINATE::default()), Some(&D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }), &card, 1, Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&5u32), Some(&1u32), D3D12_TILE_MAPPING_FLAG_NONE);
+                let moved = rig.run(|list| list.CopyBufferRegion(&other, 0, &buffer, k, k));
+                map(&rig, 1, &card, 5);
+                let after = rig.fetch(&buffer, 0, 2 * K64).is_ok_and(|r| r == bytes);
+                let va = buffer.GetGPUVirtualAddress() + k;
+                // A shader adds two words of the moved tile.
+                let shaded = rig.shade(va);
+                let sum = rig.fetch(&buffer, k + 8, 4);
+                let word = |at: usize| u32::from_le_bytes(bytes[K64 + at..K64 + at + 4].try_into().unwrap());
+                let sum_right = sum.as_ref().is_ok_and(|b| b[..] == word(0).wrapping_add(word(4)).to_le_bytes());
+                eprintln!("tiles: PC heap, {name}: stored {stored:?}; read right: {right}; moved {moved:?}, right after: {after}; shader {shaded:?}, its sum right: {sum_right}; device {:?}", device.GetDeviceRemovedReason());
+            }
+        }
+    }
 }

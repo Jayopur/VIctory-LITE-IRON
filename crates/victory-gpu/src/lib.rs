@@ -32,6 +32,8 @@ pub mod heap_hooks;
 mod mirror;
 mod rtcensus;
 mod heat;
+/// What each piece of title memory was last time, and where that says to put it.
+mod tags;
 /// The heat map's scores saved for the next session (the run's end).
 pub use heat::save_at_exit as save_heat_at_exit;
 mod heap;
