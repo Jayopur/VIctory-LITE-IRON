@@ -467,7 +467,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    let buffer = crate::pages::card_buffer(size).or_else(|| host.uav_buffer(size));
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -607,7 +607,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    let buffer = crate::pages::card_buffer(size).or_else(|| host.uav_buffer(size));
     if buffer.is_none() {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -684,7 +684,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let ranges = crate::pages::to_send(&shadow.buffer, joined(std::mem::take(&mut *dirty)));
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -2756,6 +2756,9 @@ impl Drop for Shadow {
         let window = self.window;
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
+        if self.card.is_some() {
+            crate::pages::gone(&self.buffer);
         }
         if let Some(card) = &mut self.card {
             if window {
@@ -5828,11 +5831,27 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    // Placed by page (`crate::pages`): the CPU's side in a heap of its own,
+    // shaders' side a buffer over the same memory.
+    let paged = if crate::pages::wanted(start, len) && cards() && host().is_some_and(|h| h.card_ready()) { crate::pages::window(len) } else { None };
+    let (by_page, buffer, data) = match paged {
+        Some((seen, side, data)) => (Some(seen), side, data),
+        None => {
+            let (buffer, data) = host()?.shared_buffer(len)?;
+            (None, buffer, data)
+        }
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match (!crate::heat::keeps_off_card(start, len) && crate::heat::window_may(start, len)).then(|| window_card_for(len)).flatten() {
+    let on_card = match by_page {
+        Some(seen) => {
+            WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            Some(seen)
+        }
+        None => (!crate::heat::keeps_off_card(start, len) && crate::heat::window_may(start, len)).then(|| window_card_for(len)).flatten(),
+    };
+    let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {

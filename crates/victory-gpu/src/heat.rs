@@ -45,6 +45,8 @@ struct Entry {
     writes: f32,
     /// And of "a shader was declared to write it this frame".
     gpu: f32,
+    /// And of how many asks a frame it had.
+    asks: f32,
     /// The frame the averages are as of.
     at: u32,
     /// The last frame each was counted in (once a frame).
@@ -84,6 +86,10 @@ impl Entry {
             *last = frame;
             *average += 1.0 - DECAY;
         }
+    }
+    fn read(&mut self, frame: u32, asks: u32) {
+        self.asks += (asks as f32 - self.asks) * (1.0 - DECAY);
+        self.touch(frame, Touch::Read);
     }
 }
 
@@ -138,7 +144,7 @@ fn shard(page: u64) -> &'static Mutex<HashMap<u64, Entry>> {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        ["VICTORY_HEAT", "VICTORY_HEAT_PLACE", "VICTORY_HEAT_KEEP", "VICTORY_CARD_FIT", "VICTORY_TAGS", "VICTORY_ROUTER"]
+        ["VICTORY_HEAT", "VICTORY_HEAT_PLACE", "VICTORY_HEAT_KEEP", "VICTORY_CARD_FIT", "VICTORY_TAGS", "VICTORY_ROUTER", "VICTORY_PAGES"]
             .iter()
             .any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
     })
@@ -268,6 +274,9 @@ static COUNTED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// another page took only costs a lock again (`touch` counts once a frame).
 const SEEN_SLOTS: usize = 1 << 16;
 static SEEN: [AtomicU64; SEEN_SLOTS] = [const { AtomicU64::new(0) }; SEEN_SLOTS];
+/// Repeats found in each slot since a first touch took them (a rough count:
+/// pages that share a slot share it).
+static ASKS: [std::sync::atomic::AtomicU32; SEEN_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; SEEN_SLOTS];
 
 /// Whether `page` was counted already this frame (as a read or a write);
 /// marks it if not.
@@ -277,10 +286,38 @@ fn seen(page: u64, frame: u32, what: Touch) -> bool {
     let word = (key << 32) | u64::from(frame);
     let slot = &SEEN[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize % SEEN_SLOTS];
     if slot.load(Relaxed) == word {
+        ASKS[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize % SEEN_SLOTS].fetch_add(1, Relaxed);
         return true;
     }
     slot.store(word, Relaxed);
     false
+}
+
+/// How busy tiles are, for placement by page.
+pub(crate) struct Busy {
+    pub(crate) used: f32,
+    pub(crate) rewritten: f32,
+    pub(crate) asks: f32,
+}
+
+/// Of `[address, address + len)`; `None`: nothing touched it for a while.
+pub(crate) fn busy(address: u64, len: u64) -> Option<Busy> {
+    let f = frame();
+    let mut b = Busy { used: 0.0, rewritten: 0.0, asks: 0.0 };
+    for page in address / PAGE..=(address + len - 1) / PAGE {
+        if let Some(e) = shard(page).lock().unwrap_or_else(|e| e.into_inner()).get(&page) {
+            let (r, w) = e.decayed(f);
+            b.used = b.used.max(r).max(e.card_writes(f));
+            b.rewritten = b.rewritten.max(w);
+            b.asks = b.asks.max(e.asks);
+        }
+    }
+    (b.used >= 0.01 || b.rewritten >= 0.01).then_some(b)
+}
+
+fn asks(page: u64) -> u32 {
+    let key = (page << 2) | Touch::Read as u64;
+    ASKS[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize % SEEN_SLOTS].swap(0, Relaxed) + 1
 }
 
 /// A draw or dispatch reads `[address, address + len)` (title memory).
@@ -294,7 +331,7 @@ pub(crate) fn gpu_read(address: u64, len: u64) {
     let last = ((address + len - 1) / PAGE).min(first + READ_PAGES - 1);
     for page in first..=last {
         if !seen(page, f, Touch::Read) {
-            shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().touch(f, Touch::Read);
+            shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().read(f, asks(page));
         }
     }
     COUNTED[0].fetch_add(1, Relaxed);
@@ -360,6 +397,11 @@ pub(crate) fn placing() -> bool {
 /// the tag file says of it (`crate::tags`, `VICTORY_ROUTER=1`).
 fn known(address: u64, len: u64) -> Option<Class> {
     class_of(address, len).map(|k| k.2).or_else(|| crate::tags::routed(address, len))
+}
+
+/// The copies alive now.
+pub(crate) fn copies() -> Vec<std::sync::Arc<crate::shadow::Shadow>> {
+    COPIES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
 }
 
 /// A new copy of `[address, address + len)` is kept off the card: the map
@@ -495,6 +537,7 @@ static COPIES: Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = Mutex::new(V
 pub(crate) fn track(shadow: &std::sync::Arc<crate::shadow::Shadow>) {
     if on() {
         crate::tags::born(shadow);
+        crate::pages::born(shadow);
         COPIES.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(shadow));
     }
 }

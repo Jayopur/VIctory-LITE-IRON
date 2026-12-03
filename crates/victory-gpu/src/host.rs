@@ -6309,6 +6309,8 @@ impl Host {
             }
             reads
         };
+        // (Ahead of what goes up, which depends on where tiles are.)
+        crate::pages::tick(&self.device, &self.queue);
         let card = self.card_before(&declared, &picked, flown);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -6353,6 +6355,7 @@ impl Host {
             let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // The pool's mirror: new tiles mapped and what the title's CPU
             // wrote sent, ahead of the lists that read it.
+            crate::pages::new_tiles(&self.queue);
             crate::mirror::before(&self.device, &self.queue, FINISHED.load(Ordering::Acquire), &mirror_reads);
             // Folded (`VICTORY_MIRROR_FOLD`): its lists in this send.
             let fold = crate::mirror::fold();
