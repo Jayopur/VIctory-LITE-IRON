@@ -614,6 +614,21 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// A buffer in the card+'+s memory for a copy the Operative Engine wants there
+/// ([`crate::engine::wants`]), beyond the limits above: it has its own.
+fn engine_card(start: u64, len: u64, size: u64, window: bool) -> Option<ID3D12Resource> {
+    if !cards() || size >= 1 << 30 || !crate::engine::wants(start, len, window) {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() || host.unified() {
+        return None;
+    }
+    let buffer = host.uav_buffer(size)?;
+    if window { &WINDOW_CARD_BYTES } else { &CARD_BYTES[0] }.fetch_add(size, Ordering::Relaxed);
+    Some(buffer)
+}
+
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
@@ -3283,6 +3298,7 @@ impl Shadow {
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
         crate::heat::gpu_read(address, len);
+        crate::engine::reads(self.id);
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -5446,7 +5462,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // `NON_LOCAL` Shared GPU memory (ported from RAZDA4A-XEN 76b58130).
         let (buffer, data, card) = if card_cpu_heap_ok()
             && !crate::heat::keeps_off_card(key.0, len)
-            && let Some(on_card) = card_for(size)
+            && let Some(on_card) = card_for(size).or_else(|| engine_card(key.0, len, size, false))
         {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             tracing::info!(
@@ -5469,7 +5485,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         } else {
             let (buffer, data) = host()?.shared_buffer(size)?;
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-            match (!crate::heat::keeps_off_card(key.0, len)).then(|| card_for(size)).flatten() {
+            match (!crate::heat::keeps_off_card(key.0, len)).then(|| card_for(size).or_else(|| engine_card(key.0, len, size, false))).flatten() {
                 Some(on_card) => {
                     crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                     tracing::info!(
@@ -5850,7 +5866,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             Some(seen)
         }
-        None => (!crate::heat::keeps_off_card(start, len) && crate::heat::window_may(start, len)).then(|| window_card_for(len)).flatten(),
+        None => (!crate::heat::keeps_off_card(start, len) && crate::heat::window_may(start, len)).then(|| window_card_for(len)).flatten().or_else(|| engine_card(start, len, len, true)),
     };
     let (buffer, card) = match on_card {
         Some(on_card) => {

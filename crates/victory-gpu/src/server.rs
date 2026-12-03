@@ -50,7 +50,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_SERVER").is_ok_and(|v| v == "watch");
+        let on = std::env::var("VICTORY_SERVER").is_ok_and(|v| v == "watch") || crate::engine::on();
         if on {
             tracing::warn!("smart server (VICTORY_SERVER=watch): watching copies back; it acts on nothing");
             let _ = std::thread::Builder::new().name("victory-server".into()).spawn(run);
@@ -114,6 +114,11 @@ pub(crate) fn job(p: &crate::pipeline::host::HostPipeline) {
     let stage = if p.compute { "compute" } else if p.mesh { "mesh" } else { "graphics" };
     let binds = format!("{stage}\tconstants={}\treads={}\twrites={}\tpicks_by_index={}", kinds[0], kinds[1], kinds[2], u8::from(unnamed));
     lock(cards()).entry(id).or_insert_with(|| Card { name: p.name.replace(['\n', '\t'], " "), binds });
+}
+
+/// The job this thread binds (0: none).
+pub(crate) fn current() -> u64 {
+    JOB.get()
 }
 
 /// The job being bound may write `[at, at + len)`.
@@ -276,6 +281,20 @@ fn drop_page(at: usize) {
 
 fn run() {
     let mut w = Watch::default();
+    // What an earlier run learned of each shader.
+    let before = facts().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    for line in before.lines() {
+        let Some((id, t)) = fact(line) else { continue };
+        w.jobs.insert(id, t);
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() > 4 && !f[1].is_empty() {
+            let card = Card { name: f[1].into(), binds: f[2..f.len() - 2].join("\t") };
+            lock(cards()).entry(id).or_insert(card);
+        }
+    }
+    if !w.jobs.is_empty() {
+        tracing::warn!(shaders = w.jobs.len(), "smart server: fact cards of earlier runs");
+    }
     let mut backs: Vec<(usize, usize)> = Vec::new();
     let mut reported = 0;
     let mut said = std::time::Instant::now();
@@ -306,6 +325,19 @@ fn run() {
     }
 }
 
+/// Where the fact cards are kept.
+fn facts() -> Option<std::path::PathBuf> {
+    let given = std::env::var_os("VICTORY_SERVER_FACTS").filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+    given.or_else(|| crate::engine::on().then(crate::heat::store_path).flatten().map(|p| p.with_extension("facts")))
+}
+
+/// A fact card's line: the shader and how often what it wrote was used.
+fn fact(line: &str) -> Option<(u64, Tally)> {
+    let id = u64::from_str_radix(line.split('\t').next()?, 16).ok()?;
+    let of = |name: &str| line.split('\t').find_map(|f| f.strip_prefix(name)?.parse::<u32>().ok());
+    Some((id, Tally { used: of("pages_used=")?, unused: of("pages_unused=")?, in_a_row: 0 }))
+}
+
 fn report(w: &Watch) {
     let s = &w.score;
     let share = |n: u64| 100.0 * n as f64 / s.judged.max(1) as f64;
@@ -325,7 +357,7 @@ fn report(w: &Watch) {
         s.asked_us as f64 / 1e3 / w.frame.max(1) as f64,
         LOST.load(Relaxed)
     );
-    let Some(path) = std::env::var_os("VICTORY_SERVER_FACTS").filter(|p| !p.is_empty()) else { return };
+    let Some(path) = facts() else { return };
     let cards = lock(cards());
     let mut jobs: Vec<_> = w.jobs.iter().collect();
     jobs.sort_unstable_by_key(|(_, t)| std::cmp::Reverse(t.used + t.unused));

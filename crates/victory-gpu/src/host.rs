@@ -8910,6 +8910,7 @@ impl Batch {
         }
         let us = started.elapsed().as_micros() as u64;
         crate::server::steps::refreshed(copied as usize, us);
+        crate::engine::refreshed(shadow.id(), copied as usize);
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -9677,6 +9678,7 @@ impl Meter {
         self.frames += 1;
         crate::moves::presented();
         crate::server::presented();
+        crate::engine::presented();
         crate::cardmeter::collect();
         #[cfg(feature = "diagnostics")]
         {

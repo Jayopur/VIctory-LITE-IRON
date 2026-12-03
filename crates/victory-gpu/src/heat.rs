@@ -144,7 +144,8 @@ fn shard(page: u64) -> &'static Mutex<HashMap<u64, Entry>> {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        ["VICTORY_HEAT", "VICTORY_HEAT_PLACE", "VICTORY_HEAT_KEEP", "VICTORY_CARD_FIT", "VICTORY_TAGS", "VICTORY_ROUTER", "VICTORY_PAGES"]
+        crate::engine::on()
+            || ["VICTORY_HEAT", "VICTORY_HEAT_PLACE", "VICTORY_HEAT_KEEP", "VICTORY_CARD_FIT", "VICTORY_TAGS", "VICTORY_ROUTER", "VICTORY_PAGES"]
             .iter()
             .any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
     })

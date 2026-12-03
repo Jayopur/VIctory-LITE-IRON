@@ -54,6 +54,13 @@ pub(crate) enum Kind {
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// The title+'+s lists, microseconds since the start.
+static LISTS_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn lists_us() -> u64 {
+    LISTS_US.load(Relaxed)
+}
+
 /// Pairs of timestamps in the ring.
 const PAIRS: u32 = 32768;
 /// A pair is read this long after it was recorded.
@@ -375,6 +382,7 @@ pub(crate) fn collect() {
             }
             Kind::Lists => {
                 TOTALS[4].fetch_add(us, Relaxed);
+                LISTS_US.fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
                 if let Some(name) = m.names.remove(&pair) {
                     let e = m.by_name.entry(name).or_insert((0, 0));

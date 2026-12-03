@@ -110,6 +110,8 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Times in a row its turn+'+s hash found it as it was, the guard too.
+    stable: u32,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1374,13 +1376,12 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(crate::engine::turn_every(last.stable));
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
@@ -1388,12 +1389,21 @@ impl Staging {
             }
             let hot = hot_textures() && frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
+                if frame.wrapping_add((start >> 16) as u64).is_multiple_of(8) {
+                    crate::engine::turn_passed();
+                }
                 return 0;
             }
             blind = unwritten;
+            if !unwritten {
+                last.stable = 0;
+            }
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            if blind {
+                crate::engine::turn_changed(&mut last.stable);
+            }
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
@@ -1460,6 +1470,9 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    if blind {
+                        crate::engine::turn_unchanged(&mut last.stable, size);
+                    }
                     return size;
                 }
                 last.hash = Some(hash);
@@ -1477,6 +1490,9 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            if blind {
+                crate::engine::turn_unchanged(&mut last.stable, size);
+            }
             return size;
         }
         last.hash = Some(hash);

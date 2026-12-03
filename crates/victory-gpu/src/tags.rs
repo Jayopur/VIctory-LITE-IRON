@@ -43,7 +43,7 @@ const MAGIC: u64 = 0x3130_5347_4154_4356; // "VCTAGS01"
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| routing() || std::env::var_os("VICTORY_TAGS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| routing() || crate::engine::on() || std::env::var_os("VICTORY_TAGS").is_some_and(|v| v == "1"))
 }
 
 pub(crate) fn routing() -> bool {
@@ -79,7 +79,7 @@ fn mix(words: &[u64]) -> u64 {
 
 /// The keys of a copy of `[start, start + len)`: by place (0: in no big
 /// allocation), by size.
-fn keys(start: u64, len: u64) -> [u64; 2] {
+pub(crate) fn keys(start: u64, len: u64) -> [u64; 2] {
     let r = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let place = r
         .iter()

@@ -1552,6 +1552,7 @@ fn gather_line() {
     }
     let g: Vec<usize> = GATHERED.iter().map(|g| g.load(Ordering::Relaxed)).collect();
     let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).len();
+    victory_gpu::operative_gathered(g[0] as u64, (g[2] + g[3] + g[4] + g[5]) as u64, (g[1] * PAGE >> 20) as u64);
     tracing::warn!(
         mode = gather_mode(), window_mb = window_pages() * PAGE >> 20,
         moved = g[0], copied_mb = g[1] * PAGE >> 20, aliased_moved = g[6], spared = g[7],
