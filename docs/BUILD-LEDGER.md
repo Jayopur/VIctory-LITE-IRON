@@ -195,6 +195,8 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 
 **Step 1 of the five-step plan, 2026-12-02.** Copying left with the heap hooks off-loaded: the 1,647 MiB area 88 MB/s (246 refreshes/s, about 7 MB a frame), 1,162 MiB area 4, pool 0.1. The title's memcpy/memmove/memset and single stores caught by the existing switches (`VICTORY_COPY_BESIDE=1` + `VICTORY_STORE_BESIDE=1`): 13.1 FPS (13.2-13.4 without), same 88 MB/s: no gain, off. The submitting thread's listed stages add up to about 32 ms here, the card ~60, the frame ~73-75: the card and the gap between the two come first. Next: parts together (both-1: 40% scale + every second frame).
 
+**Parts together (both-1, 2026-12-02):** 40% scale + 15 compute shaders every second frame: 15.8 FPS, card ~46 ms (13.2-13.4 and ~60 normally; 14.9 scale alone; 13.7 half rate alone; one run each): the gains add. Picture: blocky silhouettes, specks along the far shore; cause not separated yet, so not kept. Next: pictures of normal, scale only, half rate only (pic-normal, pic-scale, pic-half).
+
 Waiting on testers (steel-v3 zip of 2026-12-02 18:08 UTC, SAFE button): does SAFE reach the menu and the world on the Windows 10 PC (#42) and on the Radeon 8060S Linux PC (#43)? Whole logs asked for. Stage 2 goes on meanwhile.
 
 Built 2026-12-02: SAFE tier; shared-RAM chips detected (`VICTORY_UNIFIED`: no pool mirror or card copies for title buffers); start report in the log. All five settings started for 100 s on the laptop. Not confirmed on a shared-RAM chip or Windows 10.
