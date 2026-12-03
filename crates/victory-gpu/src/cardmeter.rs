@@ -296,6 +296,47 @@ fn micros(begin: u64, end: u64, frequency: u64) -> u64 {
 
 /// The pairs recorded long enough ago are read and added to the totals the
 /// frame-rate line prints ([`line`]). Called once a frame.
+/// Timed lists since the last table: begin, end (card ticks), kind.
+static SPANS: Mutex<Vec<(u64, u64, u8)>> = Mutex::new(Vec::new());
+
+/// The card's time between one timed list and the next, by what stands on
+/// each side (0 the mirror's sends, 1 its copy-back, 2 every other list) and
+/// by length. A gap is time no timed list runs: idle, waiting, or work that
+/// is not timed (mappings, moves of memory, untimed lists). Stretches over
+/// 20 ms are left out (loading). One queue only.
+fn gaps(frequency: u64, frames: f64) {
+    let mut spans = std::mem::take(&mut *SPANS.lock().unwrap_or_else(|e| e.into_inner()));
+    spans.sort_unstable();
+    let mut by: std::collections::BTreeMap<(u8, u8), (u64, u64)> = std::collections::BTreeMap::new();
+    // Under 20 us, 20-100, 100-500, 500-2000, longer: count and microseconds.
+    let mut sizes = [(0u64, 0u64); 5];
+    let (mut reach, mut last) = (0u64, 0u8);
+    for (begin, end, kind) in spans {
+        if reach != 0 && begin > reach {
+            let us = micros(reach, begin, frequency);
+            if us < 20_000 {
+                let e = by.entry((last, kind)).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += us;
+                let i = [20, 100, 500, 2000].iter().position(|&l| us < l).unwrap_or(4);
+                sizes[i].0 += 1;
+                sizes[i].1 += us;
+            }
+        }
+        if end > reach {
+            (reach, last) = (end, kind);
+        }
+    }
+    let all: u64 = sizes.iter().map(|s| s.1).sum();
+    let per = |n: u64| n as f64 / frames;
+    tracing::warn!(
+        "card gaps per frame: {:.1} ms; by length (<20 us, <100, <500, <2000, longer): {}; by neighbours: {}",
+        per(all) / 1e3,
+        sizes.iter().map(|s| format!("{:.1}x {:.2} ms", per(s.0), per(s.1) / 1e3)).collect::<Vec<_>>().join(", "),
+        by.iter().map(|(k, v)| format!("{}->{} {:.1}x {:.2} ms", k.0, k.1, per(v.0), per(v.1) / 1e3)).collect::<Vec<_>>().join(", ")
+    );
+}
+
 pub(crate) fn collect() {
     if !on() {
         return;
@@ -320,6 +361,9 @@ pub(crate) fn collect() {
             continue;
         }
         let us = micros(begin, end, m.frequency);
+        if us > 0 && !matches!(kind, Kind::Pipeline) {
+            SPANS.lock().unwrap_or_else(|e| e.into_inner()).push((begin, end, kind as u8));
+        }
         match kind {
             Kind::Sync => {
                 TOTALS[0].fetch_add(us, Relaxed);
@@ -349,6 +393,7 @@ pub(crate) fn collect() {
     }
     m.frames += 1;
     if m.frames >= 256 {
+        gaps(m.frequency, m.frames as f64);
         let frames = m.frames as f64;
         let mut table: Vec<(String, (u64, u64))> = m.by_name.drain().collect();
         table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));

@@ -6350,10 +6350,23 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // The pool's mirror: new tiles mapped and what the title's CPU
             // wrote sent, ahead of the lists that read it.
             crate::mirror::before(&self.device, &self.queue, FINISHED.load(Ordering::Acquire), &mirror_reads);
+            // Folded (`VICTORY_MIRROR_FOLD`): its lists in this send.
+            let fold = crate::mirror::fold();
+            if fold {
+                crate::mirror::after(&self.device, &self.queue, &mirror_written, *submitted);
+                let [ahead, behind] = crate::mirror::folded();
+                if ahead.is_some() {
+                    lists.insert(0, ahead);
+                    cuts.iter_mut().for_each(|c| *c += usize::from(*c > 0));
+                }
+                if behind.is_some() {
+                    lists.push(behind);
+                }
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6364,7 +6377,11 @@ impl Host {
                 }
                 // What the lists' shaders wrote in the mirror, into the
                 // title's memory before the fence says they are done.
-                crate::mirror::after(&self.device, &self.queue, &mirror_written, *submitted);
+                if fold {
+                    crate::mirror::sent(&self.queue);
+                } else {
+                    crate::mirror::after(&self.device, &self.queue, &mirror_written, *submitted);
+                }
                 let signalled = self.queue.Signal(&self.fence, *submitted);
                 self.mark(*submitted, mark);
                 signalled

@@ -309,6 +309,74 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// `VICTORY_MIRROR_FOLD=1` (off by default): the mirror's two lists go into
+/// the submission's own send instead of one each. The card stood ~5 ms a frame
+/// before the mirror's lists and ~2.5 around its copies back (run gaps-1).
+pub(crate) fn fold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_FOLD").is_some_and(|v| v == "1"))
+}
+
+/// Folded: the lists to go ahead of and behind the submission's.
+static FOLDED: Mutex<[Option<ID3D12CommandList>; 2]> = Mutex::new([None, None]);
+
+/// The folded lists of this submission, taken.
+pub(crate) fn folded() -> [Option<ID3D12CommandList>; 2] {
+    std::mem::take(&mut *FOLDED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Folded: the submission's lists are sent; the mirror's fence after them.
+pub(crate) fn sent(queue: &ID3D12CommandQueue) {
+    let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_ref()
+        && let Some(fence) = &s.fence
+    {
+        // SAFETY: our fence on the host's queue.
+        let _ = unsafe { queue.Signal(fence, s.fenced) };
+    }
+}
+
+/// Everything before has run, and what it wrote is seen through any buffer
+/// over the same tiles: within one send the card is not told so by itself.
+fn all_tiles_seen(list: &ID3D12GraphicsCommandList) {
+    let barriers = [
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: std::mem::ManuallyDrop::new(None),
+                    pResourceAfter: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        },
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        },
+    ];
+    // SAFETY: an open list; null resources are "any".
+    unsafe { list.ResourceBarrier(&barriers) };
+}
+
+/// Back to the common state (a buffer keeps a promoted state between the
+/// lists of one send).
+fn to_common(list: &ID3D12GraphicsCommandList, buffers: &[ID3D12Resource], from: D3D12_RESOURCE_STATES) {
+    let mut seen = std::collections::HashSet::new();
+    let barriers: Vec<D3D12_RESOURCE_BARRIER> = buffers
+        .iter()
+        .filter(|b| seen.insert(b.as_raw() as usize))
+        .map(|b| crate::host::transition(b, from, D3D12_RESOURCE_STATE_COMMON))
+        .collect();
+    if !barriers.is_empty() {
+        // SAFETY: an open list, live buffers it used in `from`.
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
+}
+
 /// Before a submission's lists, on the host's queue: new tiles mapped, and
 /// what changed sent, in a list of its own. `reads`: the title ranges the
 /// submission's lists read through mirrored copies. `finished`: the newest
@@ -434,6 +502,7 @@ pub(crate) fn before(device: &ID3D12Device, queue: &ID3D12CommandQueue, finished
             return;
         }
         let timed = crate::cardmeter::begin(&slot.list, crate::cardmeter::Kind::Sync);
+        let mut used: Vec<ID3D12Resource> = Vec::new();
         let mut at = 0usize;
         for &(from, to) in &send {
             let n = to - from;
@@ -441,16 +510,29 @@ pub(crate) fn before(device: &ID3D12Device, queue: &ID3D12CommandQueue, finished
             let w = (from - pool) / WINDOW;
             if let Some(Some(window)) = windows.get(w) {
                 slot.list.CopyBufferRegion(window, (from - pool - w * WINDOW) as u64, &upload, at as u64, n as u64);
+                if used.last().is_none_or(|u| u.as_raw() != window.as_raw()) {
+                    used.push(window.clone());
+                }
             }
             at += n;
+        }
+        if fold() {
+            to_common(&slot.list, &used, D3D12_RESOURCE_STATE_COPY_DEST);
+            all_tiles_seen(&slot.list);
         }
         crate::cardmeter::end(&slot.list, timed);
         if slot.list.Close().is_err() {
             return;
         }
-        queue.ExecuteCommandLists(&[Some(slot.list.cast().expect("a command list"))]);
+        if fold() {
+            FOLDED.lock().unwrap_or_else(|e| e.into_inner())[0] = slot.list.cast().ok();
+        } else {
+            queue.ExecuteCommandLists(&[Some(slot.list.cast().expect("a command list"))]);
+        }
         s.fenced += 1;
-        if let Some(fence) = &s.fence {
+        if !fold()
+            && let Some(fence) = &s.fence
+        {
             let _ = queue.Signal(fence, s.fenced);
         }
         slot.ran = s.fenced;
@@ -631,22 +713,38 @@ pub(crate) fn after(device: &ID3D12Device, queue: &ID3D12CommandQueue, written: 
             return;
         }
         let timed = crate::cardmeter::begin(&slot_ref.list, crate::cardmeter::Kind::Check);
+        if fold() {
+            all_tiles_seen(&slot_ref.list);
+        }
+        let (mut read, mut put): (Vec<ID3D12Resource>, Vec<ID3D12Resource>) = (Vec::new(), Vec::new());
         for (a, b, buf, off) in &targets {
             let w = (a - pool) / WINDOW;
             if let Some(Some(window)) = windows.get(w) {
                 slot_ref.list.CopyBufferRegion(buf, *off, window, (a - pool - w * WINDOW) as u64, (b - a) as u64);
+                read.push(window.clone());
+                put.push(buf.clone());
                 copied += (b - a) as u64;
             }
+        }
+        if fold() {
+            to_common(&slot_ref.list, &read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            to_common(&slot_ref.list, &put, D3D12_RESOURCE_STATE_COPY_DEST);
         }
         crate::cardmeter::end(&slot_ref.list, timed);
         if slot_ref.list.Close().is_err() {
             return;
         }
-        queue.ExecuteCommandLists(&[Some(slot_ref.list.cast().expect("a command list"))]);
+        if fold() {
+            FOLDED.lock().unwrap_or_else(|e| e.into_inner())[1] = slot_ref.list.cast().ok();
+        } else {
+            queue.ExecuteCommandLists(&[Some(slot_ref.list.cast().expect("a command list"))]);
+        }
         slot_ref.ran = fenced;
     }
     s.fenced = fenced;
-    if let Some(fence) = &s.fence {
+    if !fold()
+        && let Some(fence) = &s.fence
+    {
         // SAFETY: our fence on the host's queue.
         let _ = unsafe { queue.Signal(fence, fenced) };
     }
