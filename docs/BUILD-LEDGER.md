@@ -236,6 +236,8 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 - With frame generation (600 s each): engine on 12.0 real, 23.9-24.6 shown; engine off 12.3 real, 24.4-24.8 shown. Delay 36-45 ms. Together no gain.
 - Still only watching: pool copy-back, the command watcher. The gatherer is not steered, the drawing watcher is basic. Not complete.
 
+**User's own run, 2026-12-03 17:28-17:48 (bench-profile, Steel LOW tier, free play, Operative Engine and frame generation off).** 11-12 FPS in minutes 4-11, 8.6 by minute 14, then 0.5-6.6 in the last 5 minutes; draws ~3500 -> ~8000, CPU preparing ~50 -> ~83 ms, card ~60 -> ~80 ms, dropped draws up to 2807. Single frames of 0.6-3.2 s at the end; cause not proven. Card power limit read 95 W after the run (35 W in the tests before); power cable off and on 17:26; not known what it drew in the run. Not the test scene: not comparable.
+
 **Smart server, first step: watch only (`VICTORY_SERVER=watch`, off; facts of each shader in `VICTORY_SERVER_FACTS=<file>`), 2026-12-03 (server-1, 480 s).** `server.rs`. Sees whether the CPU used a copied-back pool page by taking it out of the working set and asking later (no faults, no guards).
 - Of 6.5 million page samples 95.3% were not used by the CPU before the next copy back. A page rule (not used 3 times) would leave out 93.7% and be wrong in 0.17% of all; the rule by shader 70.1% and 0.46%. 406 jobs, 67 never used. Own thread 1.6 ms a frame. 13.3 FPS, picture normal in one screenshot.
 - Not seen: uses through another address of the same memory, uses by the card from title memory, memory outside the pool. Only a use before the next copy is counted.
