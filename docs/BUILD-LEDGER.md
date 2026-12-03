@@ -211,6 +211,15 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 
 **Pool mirror for the 1,647 MiB area:** not extended. It is a reservation of physical-page views (remapped, aliased, not openable whole), which `mirror::placed` refuses; refreshes there are ~7 MB a frame, and the card is the limit. #50 comes first.
 
+**Deep dive, 2026-12-03 (300 s runs, opening cutscene; deep-1 10.0, deep-2 with the pipeline meter 8.8, deep-3 10.5 and 10.2 STEADY).**
+- Card power: the limit the driver enforces was 35 W in all 153 samples (default 60, max 95), plugged in, Windows plan Turbo; in the steady part 41 of 44 samples said "power cap", clock 1,792 MHz mean of 2,100, 62 C. Clock alone is at most ~17%. Why it is 35 W is not known (a laptop firmware / Armoury Crate setting is the guess). Every benchmark in this ledger may have been run like this.
+- Card, PCIe: 2,457 MB/s received on average (44 samples) ~ 245 MB a frame, against ~20-35 MB a frame our copies send; 4.0 GB/s the most; Gen3 x8. Memory controller 11% busy. Fits the card reading the PC's memory; NOT proven to be what it waits for.
+- Card time (deep-2): 68.2 ms in 1,151 pipelines; compute 37, mesh 18, vertex 7 of the 62.5 named; the dearest 2.1 ms, the top 10 12.1, the top 50 30.7.
+- Card idle 4-12 ms a frame, nearly all while our submitting thread worked.
+- Submitting thread ~38-42 ms a frame: lists' steps ~16-23, card copies ~9-11, writes put under flights ~3.4, asking ~2.4, snapshots ~1.5. Workers stand waiting (wide 95%, list 62% of samples): one thread in a row is the limit, not the cores (71% busy). It waits 45-53 ms for the card, so the card is first.
+- RAM: 0.65 GB free of 15.4, commit 42.6 GB, game private 17.9 GB with 6.9 GB resident; hard faults 11,449 pages/s = ~47 MB/s from the SSD in steady play (other programs included). Whose pages they are is not known.
+- qBittorrent had used 11,476 s of CPU and was running in deep-1.
+
 **Movement recorder and perfect-future test (#27, first two steps; `VICTORY_MOVES=<file>`, off), 2026-12-03.** `moves.rs`, `scripts/moves.mjs` (node). Records pages read / rewritten / written by the card, copies, file writes, card waits, and every dispatch with its constants, inputs and outputs. One minute (run moves-1, 453 frames, the opening boat cutscene, not free play):
 - Pages read a frame 20,203: "as last frame" misses 2,468; "as any of the last 3 frames" misses 210 (1.0%), 2,932 uncalled for. CPU rewrites are hard: 393 a frame, the last-3 guess misses 149.
 - Repeated compute (#44): 21.7% of dispatches are asked the same as a frame before, but by card time only 1.29 of the 20.6 ms the log names (the dearest, 3.84 ms, never); loose test 0.60, strict 0.00. Limits: one scene; about a quarter of the card's 75 ms is covered; signatures hold addresses and all constants, so equal outcomes can be missed; draws' unordered writes and clears not seen. Verdict: skipping unchanged compute is worth at most ~1-2 ms of these; #44 goes down the list.
