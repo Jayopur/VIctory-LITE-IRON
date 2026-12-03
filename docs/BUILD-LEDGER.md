@@ -218,6 +218,7 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 - Card idle 4-12 ms a frame, nearly all while our submitting thread worked.
 - Submitting thread ~38-42 ms a frame: lists' steps ~16-23, card copies ~9-11, writes put under flights ~3.4, asking ~2.4, snapshots ~1.5. Workers stand waiting (wide 95%, list 62% of samples): one thread in a row is the limit, not the cores (71% busy). It waits 45-53 ms for the card, so the card is first.
 - RAM: 0.65 GB free of 15.4, commit 42.6 GB, game private 17.9 GB with 6.9 GB resident; hard faults 11,449 pages/s = ~47 MB/s from the SSD in steady play (other programs included). Whose pages they are is not known.
+- Re-test ram-1 with Discord and Chrome's window closed (power still 35 W; Armoury Crate not switched, needs the user at the laptop; Windows plan Turbo, Armoury's saved AC mode 3, meaning not known): STEADY 10.5 FPS (300 s; 10.0, 10.5, 10.2 before: no difference beyond noise unless listed otherwise).
 - qBittorrent had used 11,476 s of CPU and was running in deep-1.
 
 **Movement recorder and perfect-future test (#27, first two steps; `VICTORY_MOVES=<file>`, off), 2026-12-03.** `moves.rs`, `scripts/moves.mjs` (node). Records pages read / rewritten / written by the card, copies, file writes, card waits, and every dispatch with its constants, inputs and outputs. One minute (run moves-1, 453 frames, the opening boat cutscene, not free play):
