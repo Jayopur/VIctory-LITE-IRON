@@ -20,6 +20,8 @@
 //! The submitting thread only leaves the ranges here; the thread below does
 //! the rest, at most [`MOST`] pages a frame.
 
+pub(crate) mod steps;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -130,6 +132,7 @@ pub(crate) fn copied_back(from: usize, to: usize) {
 
 pub(crate) fn presented() {
     if on() {
+        steps::presented();
         push(Event::Frame);
     }
 }
@@ -274,6 +277,7 @@ fn drop_page(at: usize) {
 fn run() {
     let mut w = Watch::default();
     let mut backs: Vec<(usize, usize)> = Vec::new();
+    let mut reported = 0;
     let mut said = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(8));
@@ -296,6 +300,8 @@ fn run() {
         if said.elapsed().as_secs() >= 10 {
             said = std::time::Instant::now();
             report(&w);
+            steps::report((w.frame - reported) as f64);
+            reported = w.frame;
         }
     }
 }

@@ -221,6 +221,15 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 - Re-test ram-1 with Discord and Chrome's window closed (power still 35 W; Armoury Crate not switched, needs the user at the laptop; Windows plan Turbo, Armoury's saved AC mode 3, meaning not known): STEADY 10.5 FPS (300 s; 10.0, 10.5, 10.2 before: no difference beyond noise unless listed otherwise).
 - qBittorrent had used 11,476 s of CPU and was running in deep-1.
 
+**Commands and card, measured 2026-12-03 (steps-1, 480 s, 13.4 FPS, in game; replay of capture-6 of Nov 30, ~45 ms against ~61 in game, card memory over budget).** `server/steps.rs`, with `VICTORY_SERVER=watch`.
+- Lists' steps, ~17-21 ms a frame on the submitting thread: 10.4-11.3 ms "refreshes ahead of writes" (textures and copies brought up to date together), 1.4-1.9 copies done on the card, 1.4-1.6 noting ~21,000 refreshes, ~1 refreshes at the end, the rest under 0.6 each. Within the first, thread sums: copies 7.6-8.2 ms (79 of ~190 copied something), textures ~17.6 ms (6.1 asking the write watch). How many textures really changed: not measured.
+- Replaying whole lists (#13): 6 of ~102 lists (about 20 of 25,000 steps) ask as in the last 3 frames, by address: no gain that way.
+- Replay, data place: buffers all in PC memory 165 ms (against 50.3 the same way); all on the card 51 (over budget); 24 cached buffers over 4 MB (260 MB) on the card 41.8-42.3 in 3 runs against 44.5-45.6; all 1 MB+ (958 MB) no gain. Best submission of many runs, summed: 42.8 -> 35.1, optimistic.
+- Replay, shaders: two identical sets differ by ~1.5 ms by order in --compare. OPT=127 no gain. LDS_BOUNDS, WAVE_WIDE, UNIFORM_LOADS change no shader of this capture. RDNA_FLOAT=0 did not finish in 150 s.
+- Replay, waits: no unordered-access barriers 43.8-43.9 against 45.2-45.4 (b1 49.5 drifted); one send 43.1; no clamps 43.9; no hash passes 45.0; merged barriers 45.3. At most ~1.5-2 ms: small, near the noise.
+
+51. **Placement learner (user, 2026-12-03): the smart server also learns where each heavy piece of data belongs (card, CPU-side, RAM) and which processor each job runs best on, by measured benefit, remembers it between runs, starts data there and keeps it there.** Keys must survive restarts (shader + slot, size, streamed file + offset), not addresses. With #49, the router and tag file. Not built.
+
 **Smart server, first step: watch only (`VICTORY_SERVER=watch`, off; facts of each shader in `VICTORY_SERVER_FACTS=<file>`), 2026-12-03 (server-1, 480 s).** `server.rs`. Sees whether the CPU used a copied-back pool page by taking it out of the working set and asking later (no faults, no guards).
 - Of 6.5 million page samples 95.3% were not used by the CPU before the next copy back. A page rule (not used 3 times) would leave out 93.7% and be wrong in 0.17% of all; the rule by shader 70.1% and 0.46%. 406 jobs, 67 never used. Own thread 1.6 ms a frame. 13.3 FPS, picture normal in one screenshot.
 - Not seen: uses through another address of the same memory, uses by the card from title memory, memory outside the pool. Only a use before the next copy is counted.

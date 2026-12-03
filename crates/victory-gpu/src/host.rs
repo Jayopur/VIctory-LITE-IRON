@@ -6228,11 +6228,13 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        let mut clock = crate::server::steps::begin();
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        crate::server::steps::spent(crate::server::steps::What::Ahead, &mut clock);
         stage.next("submit: the lists' steps");
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6242,9 +6244,12 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        let mut clock = crate::server::steps::begin();
         batch.fill();
+        crate::server::steps::spent(crate::server::steps::What::LastFills, &mut clock);
         stage.next("submit: the last refreshes");
         batch.flush();
+        crate::server::steps::spent(crate::server::steps::What::LastRefreshes, &mut clock);
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -8050,10 +8055,39 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        use crate::server::steps::{self, What};
+        let mut clock = steps::begin();
+        let (mut asked, mut asking) = (0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
+            if clock.is_some() {
+                asking += 1;
+                let [kind, at, len] = match step {
+                    Step::Copy(dst, _, len) => [1, *dst, *len],
+                    Step::Fill(_, src, len, _) => [2, *src, *len],
+                    Step::Placed(p) => [3, p.dst, p.len],
+                    Step::Refresh(s, at, len) => [4 ^ std::sync::Arc::as_ptr(s) as usize, *at, *len],
+                    Step::GpuWrite(_, at, len) => [5, *at, *len],
+                    Step::Texture(t) => [6, std::sync::Arc::as_ptr(t) as usize, 0],
+                    Step::Run(_) | Step::Host(..) => [7, 0, 0],
+                    Step::Plane(..) => [8, 0, 0],
+                };
+                steps::mix(&mut asked, kind);
+                steps::mix(&mut asked, at);
+                steps::mix(&mut asked, len);
+            }
+            let what = match step {
+                Step::Copy(..) => What::Copy,
+                Step::Fill(..) => What::Fill,
+                Step::Placed(_) => What::Placed,
+                Step::Refresh(..) => What::Refresh,
+                Step::Run(_) | Step::Host(..) => What::Work,
+                Step::GpuWrite(..) => What::Wrote,
+                Step::Texture(_) => What::Texture,
+                Step::Plane(..) => What::Plane,
+            };
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
@@ -8083,7 +8117,8 @@ impl HostList {
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
-                        continue;
+                        steps::spent(what, &mut clock);
+                    continue;
                     }
                     let started = std::time::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
@@ -8108,6 +8143,7 @@ impl HostList {
                         refreshed += *len as u64;
                     }
                     batch.add(shadow, *address, *len);
+                    steps::spent(what, &mut clock);
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
@@ -8129,6 +8165,7 @@ impl HostList {
                         add(C::Runs, 1);
                         add(C::RunUs, started.elapsed().as_micros() as u64);
                     }
+                    steps::spent(what, &mut clock);
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
@@ -8146,6 +8183,7 @@ impl HostList {
                         add(C::GpuWrites, 1);
                         add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
                     }
+                    steps::spent(what, &mut clock);
                     continue;
                 }
                 Step::Texture(staging) => {
@@ -8155,6 +8193,7 @@ impl HostList {
                             batch.refresh_textures();
                         }
                     }
+                    steps::spent(what, &mut clock);
                     continue;
                 }
                 Step::Plane((_, len), fill) => {
@@ -8162,11 +8201,16 @@ impl HostList {
                     fill();
                     PREPARING[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                     PREPARING[3].fetch_add(*len as u64, Ordering::Relaxed);
+                    steps::spent(what, &mut clock);
                     continue;
                 }
             };
             us += started.elapsed();
             bytes += copied as u64;
+            steps::spent(what, &mut clock);
+        }
+        if clock.is_some() {
+            steps::list(asked, asking);
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
@@ -8865,6 +8909,7 @@ impl Batch {
             crate::moves::note(crate::moves::Kind::Copied, copied as u32, from as u64);
         }
         let us = started.elapsed().as_micros() as u64;
+        crate::server::steps::refreshed(copied as usize, us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
