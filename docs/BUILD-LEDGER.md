@@ -230,6 +230,11 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 
 51. **Placement learner (user, 2026-12-03): the smart server also learns where each heavy piece of data belongs (card, CPU-side, RAM) and which processor each job runs best on, by measured benefit, remembers it between runs, starts data there and keeps it there.** Keys must survive restarts (shader + slot, size, streamed file + offset), not addresses. With #49, the router and tag file. Not built.
 
+**Operative Engine (`VICTORY_OPERATIVE=watch|act`, off; `VICTORY_OPERATIVE_PARTS` 1 placement, 2 textures; `VICTORY_OPERATIVE_MB`), 2026-12-03.** `engine.rs`: joins the tags, heat map, fact cards, predictor, gatherer and card meter. Picks heavy data, tries it on the card (off/on/off/on, by the card's own clock), remembers the result between runs (`.operative2`), and asks less often about textures that do not change.
+- 480 s runs: on 13.5, 13.5; off 13.1. 600 s runs (later version): on 13.3, 13.4; off 13.3. No proven gain in FPS.
+- The data does reach the card (24-59 MB in the last version's trials, logged each time). op-act-3: three trials good (0.75 to 1.6 ms of ~60), two bad, two unclear; op-act-4: none good, two bad, five unclear. Near the noise.
+- Still only watching: pool copy-back, the command watcher. The gatherer is not steered, the drawing watcher is basic. Not complete.
+
 **Smart server, first step: watch only (`VICTORY_SERVER=watch`, off; facts of each shader in `VICTORY_SERVER_FACTS=<file>`), 2026-12-03 (server-1, 480 s).** `server.rs`. Sees whether the CPU used a copied-back pool page by taking it out of the working set and asking later (no faults, no guards).
 - Of 6.5 million page samples 95.3% were not used by the CPU before the next copy back. A page rule (not used 3 times) would leave out 93.7% and be wrong in 0.17% of all; the rule by shader 70.1% and 0.46%. 406 jobs, 67 never used. Own thread 1.6 ms a frame. 13.3 FPS, picture normal in one screenshot.
 - Not seen: uses through another address of the same memory, uses by the card from title memory, memory outside the pool. Only a use before the next copy is counted.

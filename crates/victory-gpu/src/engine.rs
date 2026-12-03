@@ -39,9 +39,12 @@ use crate::shadow::Shadow;
 const BATCH: u64 = 64 << 20;
 const LEAST: u64 = 256 << 10;
 /// A time of a trial, and what is left out after each change.
-const SPAN: std::time::Duration = std::time::Duration::from_secs(6);
+const SPAN: std::time::Duration = std::time::Duration::from_millis(4500);
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(3500);
-const WORTH_US: f64 = 700.0;
+const WORTH_US: f64 = 250.0;
+/// The scene holds still enough for a trial: the card's times of the last
+/// seconds lie this close together.
+const STILL: f64 = 0.12;
 const TRIES: u32 = 2;
 const STABLE: u32 = 16;
 /// The card's time a frame from which the world is taken as running.
@@ -236,7 +239,7 @@ impl Memory {
 }
 
 fn path() -> Option<std::path::PathBuf> {
-    Some(crate::heat::store_path()?.with_extension("operative"))
+    Some(crate::heat::store_path()?.with_extension("operative2"))
 }
 
 /// Read once. Places that start on the card are read from here at a copy's
@@ -404,7 +407,7 @@ fn verdict(t: [f64; 4]) -> Verdict {
     let gain = (t[0] + t[2] - t[1] - t[3]) / 2.0;
     // Off and off again should agree: else it was the scene.
     let drift = (t[0] - t[2]).abs().max((t[1] - t[3]).abs());
-    if drift > 0.15 * t[0] {
+    if drift > gain.max(0.02 * t[0]) {
         Verdict::Unclear
     } else if gain >= WORTH_US && t[1].max(t[3]) < t[0].min(t[2]) {
         Verdict::Good(gain as i64)
@@ -417,6 +420,8 @@ struct Trial {
     pieces: Vec<Piece>,
     ranges: Vec<(u64, u64)>,
     times: Vec<f64>,
+    /// How much of it lay on the card each time, MB.
+    on_card: Vec<u64>,
     since: std::time::Instant,
     from: Option<(u64, u64)>,
 }
@@ -448,6 +453,7 @@ fn run() {
     let mut verified = false;
     let mut world = 0u32;
     let mut last = clock();
+    let mut lately: std::collections::VecDeque<f64> = Default::default();
     let mut said = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -458,10 +464,16 @@ fn run() {
         }
         if let Some(us) = us {
             world = if us >= WORLD_US { world + 1 } else { 0 };
+            lately.push_back(us);
+            if lately.len() > 8 {
+                lately.pop_front();
+            }
         }
-        if acts(1) && world >= 20 {
+        let (low, high) = lately.iter().fold((f64::MAX, 0f64), |(l, h), &u| (l.min(u), h.max(u)));
+        let still = lately.len() == 8 && high - low <= STILL * low;
+        if acts(1) && world >= 20 && (trial.is_some() || still) {
             step(&mut trial, &mut told, &mut tried, &mut unclear, &mut verified);
-        } else if let Some(t) = trial.take() {
+        } else if world < 20 && let Some(t) = trial.take() {
             // The world went (a menu, a loading): off again, judged another time.
             put(&t.ranges, false);
             told.unclear += 1;
@@ -490,6 +502,7 @@ fn step(
         }
         let Some(us) = us_a_frame(from, clock()) else { return };
         t.times.push(us);
+        t.on_card.push(pieces().iter().filter(|p| p.card && t.ranges.contains(&(p.start, p.len))).map(|p| p.len).sum::<u64>() >> 20);
         if t.times.len() < 4 {
             put(&t.ranges, t.times.len() % 2 == 1);
             t.since = std::time::Instant::now();
@@ -503,6 +516,7 @@ fn step(
             pieces = t.ranges.len(),
             mb = t.ranges.iter().map(|r| r.1).sum::<u64>() >> 20,
             off_on_off_on_us = ?t.times.iter().map(|t| *t as u64).collect::<Vec<_>>(),
+            mb_on_card_each_time = ?t.on_card,
             verdict = ?v,
             "Operative Engine: a trial of data on the card"
         );
@@ -524,7 +538,7 @@ fn step(
                 for r in &t.ranges {
                     let n = unclear.entry(*r).or_insert(0);
                     *n += 1;
-                    if *n >= 2 {
+                    if *n >= 4 {
                         tried.insert(*r);
                     }
                 }
@@ -580,7 +594,7 @@ fn step(
     let ranges: Vec<(u64, u64)> = batch.iter().map(|p| (p.start, p.len)).collect();
     // The first time is off the card.
     put(&ranges, false);
-    *trial = Some(Trial { pieces: batch, ranges, times: Vec::new(), since: std::time::Instant::now(), from: None });
+    *trial = Some(Trial { pieces: batch, ranges, times: Vec::new(), on_card: Vec::new(), since: std::time::Instant::now(), from: None });
 }
 
 fn report(told: &Told, trial: &Option<Trial>) {
@@ -624,8 +638,11 @@ mod tests {
     #[test]
     fn only_what_is_faster_both_times_is_good() {
         assert_eq!(verdict([60_000.0, 57_000.0, 61_000.0, 58_000.0]), Verdict::Good(3000));
+        // Small and steady counts; as small as the scene's own changes does not.
+        assert_eq!(verdict([61_300.0, 60_900.0, 61_400.0, 60_900.0]), Verdict::Good(450));
         // Faster on the whole, but not both times.
-        assert!(matches!(verdict([60_000.0, 59_800.0, 63_000.0, 60_500.0]), Verdict::Bad(_)));
+        assert_eq!(verdict([60_000.0, 60_100.0, 61_000.0, 59_900.0]), Verdict::Bad(500));
+        assert_eq!(verdict([60_000.0, 59_800.0, 65_000.0, 60_500.0]), Verdict::Unclear);
         assert!(matches!(verdict([60_000.0, 59_800.0, 60_100.0, 59_900.0]), Verdict::Bad(_)));
         assert_eq!(verdict([60_000.0, 50_000.0, 40_000.0, 30_000.0]), Verdict::Unclear);
     }
