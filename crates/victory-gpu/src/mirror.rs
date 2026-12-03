@@ -299,6 +299,7 @@ pub(crate) fn is_ours(buffer: &ID3D12Resource) -> bool {
 /// A writer told that `[at, at + len)` changed (DirectStorage, file reads,
 /// our landings): sent at the next submission where mirrored.
 pub(crate) fn wrote(at: usize, len: usize) {
+    crate::moves::note(crate::moves::Kind::Told, (len >> 10) as u32, at as u64);
     let Some((p, n)) = pool() else { return };
     let (from, to) = (at.max(p), at.saturating_add(len).min(p + n));
     if from >= to {
@@ -487,6 +488,9 @@ pub(crate) fn before(device: &ID3D12Device, queue: &ID3D12CommandQueue, finished
     send.sort_unstable();
     send.dedup();
     let bytes: usize = send.iter().map(|(a, b)| b - a).sum();
+    for &(a, b) in &send {
+        crate::moves::note(crate::moves::Kind::Mirror, (b - a) as u32, a as u64);
+    }
     let Some(slot) = take_slot(device, s, bytes) else {
         tracing::warn!(bytes, "pool mirror: no list or upload memory to send with; the mirror is behind");
         return;

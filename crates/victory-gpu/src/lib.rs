@@ -32,6 +32,8 @@ pub mod heap_hooks;
 mod mirror;
 mod rtcensus;
 mod heat;
+/// What data really moved, recorded for the replay.
+mod moves;
 /// What each piece of title memory was last time, and where that says to put it.
 mod tags;
 /// Copies' busy tiles on the card, the others in the PC's memory.

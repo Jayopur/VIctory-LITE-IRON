@@ -3194,6 +3194,36 @@ impl State {
         });
     }
 
+    /// Records a dispatch for the replay ([`crate::moves`]): what it is
+    /// asked to do, what it reads and what it writes.
+    fn note_job(&self, p: &HostPipeline, flags: u32, words: &[u32]) {
+        let Some(stage) = p.stages.first().filter(|_| crate::moves::on()) else {
+            return;
+        };
+        let t = stage.translated();
+        let unnamed = t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES)
+            || t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY);
+        let mut job = crate::moves::Job::new(&p.name, flags | if unnamed { 2 } else { 0 }, words);
+        for u in &t.used {
+            match (u.root, self.roots_ref(true).get(usize::from(u.slot))) {
+                (RootType::Descriptor, Some(&Root::View(at))) if u.kind == ResourceType::Cbv => job.memory(at, 256),
+                (RootType::Descriptor, Some(&Root::View(at))) => job.root(at, u.kind == ResourceType::Uav),
+                (RootType::Table, Some(Root::Table(table))) => {
+                    if let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                        job.view(u.kind, &view);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for root in self.roots_ref(true) {
+            if let Root::Constants(c) = root {
+                job.constants(c);
+            }
+        }
+        job.done();
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
@@ -3264,6 +3294,7 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        self.note_job(p, 0, &[x, y, z]);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
@@ -4704,6 +4735,9 @@ impl State {
         });
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        if kind == DISPATCH {
+            self.note_job(p, 1, &[max]);
+        }
         if kind == MESH {
             self.mesh_scissor(list, true);
         }

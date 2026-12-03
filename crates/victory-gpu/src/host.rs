@@ -5929,6 +5929,7 @@ impl Host {
                 }
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+                crate::moves::note(crate::moves::Kind::Wait, why as u32, gpu.as_micros() as u64);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -6984,6 +6985,9 @@ impl HostList {
             return;
         };
         let found = coming.wait();
+        for (_, from, to) in &found {
+            crate::heat::possible_read(*from, to - from);
+        }
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
         deferred
@@ -8856,6 +8860,9 @@ impl Batch {
         let copied = shadow.update(from, to - from);
         shadow.note_refresh(copied);
         crate::census::refreshed(from, copied as u64);
+        if copied != 0 {
+            crate::moves::note(crate::moves::Kind::Copied, copied as u32, from as u64);
+        }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -9622,6 +9629,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        crate::moves::presented();
         crate::cardmeter::collect();
         #[cfg(feature = "diagnostics")]
         {

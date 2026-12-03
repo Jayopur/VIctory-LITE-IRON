@@ -322,6 +322,7 @@ fn asks(page: u64) -> u32 {
 
 /// A draw or dispatch reads `[address, address + len)` (title memory).
 pub(crate) fn gpu_read(address: u64, len: u64) {
+    crate::moves::pages(crate::moves::Kind::Read, address, len);
     if !on() || len == 0 {
         return;
     }
@@ -337,9 +338,26 @@ pub(crate) fn gpu_read(address: u64, len: u64) {
     COUNTED[0].fetch_add(1, Relaxed);
 }
 
+/// The heap pass made `[address, address + len)` ready for shaders that pick
+/// buffers by an index: they may read it. Not counted until 2026-12-03 where
+/// the pass runs on its own thread (the usual way), so what only such shaders
+/// read looked cold.
+pub(crate) fn possible_read(address: u64, len: u64) {
+    crate::moves::pages(crate::moves::Kind::Possible, address, len);
+    if on() && len != 0 {
+        let f = frame();
+        for page in address / PAGE..=(address + len - 1) / PAGE {
+            if !seen(page, f, Touch::Read) {
+                shard(page).lock().unwrap_or_else(|e| e.into_inner()).entry(page).or_default().read(f, asks(page));
+            }
+        }
+    }
+}
+
 /// The CPU rewrote the 64 KiB page `page` (an index: address / 64 KiB) since
 /// its copy last took it.
 pub(crate) fn cpu_write(page: u64) {
+    crate::moves::pages(crate::moves::Kind::CpuWrite, page * PAGE, 1);
     if !on() {
         return;
     }
@@ -352,6 +370,7 @@ pub(crate) fn cpu_write(page: u64) {
 
 /// Shaders are declared to write `[address, address + len)`.
 pub(crate) fn card_write(address: u64, len: u64) {
+    crate::moves::pages(crate::moves::Kind::CardWrite, address, len);
     if !on() || len == 0 {
         return;
     }
