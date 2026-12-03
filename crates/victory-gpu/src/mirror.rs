@@ -433,6 +433,7 @@ pub(crate) fn before(device: &ID3D12Device, queue: &ID3D12CommandQueue, finished
         if slot.allocator.Reset().is_err() || slot.list.Reset(&slot.allocator, None).is_err() {
             return;
         }
+        let timed = crate::cardmeter::begin(&slot.list, crate::cardmeter::Kind::Sync);
         let mut at = 0usize;
         for &(from, to) in &send {
             let n = to - from;
@@ -443,6 +444,7 @@ pub(crate) fn before(device: &ID3D12Device, queue: &ID3D12CommandQueue, finished
             }
             at += n;
         }
+        crate::cardmeter::end(&slot.list, timed);
         if slot.list.Close().is_err() {
             return;
         }
@@ -628,6 +630,7 @@ pub(crate) fn after(device: &ID3D12Device, queue: &ID3D12CommandQueue, written: 
         if slot_ref.allocator.Reset().is_err() || slot_ref.list.Reset(&slot_ref.allocator, None).is_err() {
             return;
         }
+        let timed = crate::cardmeter::begin(&slot_ref.list, crate::cardmeter::Kind::Check);
         for (a, b, buf, off) in &targets {
             let w = (a - pool) / WINDOW;
             if let Some(Some(window)) = windows.get(w) {
@@ -635,6 +638,7 @@ pub(crate) fn after(device: &ID3D12Device, queue: &ID3D12CommandQueue, written: 
                 copied += (b - a) as u64;
             }
         }
+        crate::cardmeter::end(&slot_ref.list, timed);
         if slot_ref.list.Close().is_err() {
             return;
         }

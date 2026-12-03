@@ -199,6 +199,8 @@ Tag all data, decide where each piece lives when it is allocated, remember it fo
 
 **REJECTED BY THE USER 2026-12-02: lower resolution (40% scale) and half-rate effects.** Never part of the plan; not to be proposed or used as speed gains. `VICTORY_EVERY_OTHER` removed. #45 is closed for the same reason. The figures above stay only as a record. LOW stays at 60%.
 
+**Where the frame goes at normal quality (meter-1, 2026-12-02), 13.1 FPS, ~75 ms:** card busy ~97% (idle 1-3 ms, so preparing ahead alone can win back about that); title's lists ~61 ms; the pool mirror's own lists, now timed: sends ~0.9 ms, copy-back ~3.0 ms (~18 MB a frame, 242 MB/s). About 8-10 ms of busy card time is still not timed (between lists, or Windows moving memory: not known). Next: smarter copy-back (#6, at most ~3 ms), then the untimed part.
+
 Waiting on testers (steel-v3 zip of 2026-12-02 18:08 UTC, SAFE button): does SAFE reach the menu and the world on the Windows 10 PC (#42) and on the Radeon 8060S Linux PC (#43)? Whole logs asked for. Stage 2 goes on meanwhile.
 
 Built 2026-12-02: SAFE tier; shared-RAM chips detected (`VICTORY_UNIFIED`: no pool mirror or card copies for title buffers); start report in the log. All five settings started for 100 s on the laptop. Not confirmed on a shared-RAM chip or Windows 10.
