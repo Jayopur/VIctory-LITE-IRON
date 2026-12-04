@@ -2421,16 +2421,98 @@ fn spare_of(size: u64) -> &'static Mutex<Spare<Chunk>> {
 /// The most the list threads keep of the small chunks, whatever the rest.
 const SPARE_SMALL: u64 = 192 << 20;
 
+/// Chunks of [`SCRATCH_CHUNK`] made ahead on a thread of their own, so that a
+/// list thread that needs one takes it ready (`VICTORY_CHUNKS_AHEAD_MB`, 64;
+/// 0: off). Short of memory, the kept chunks are trimmed and the list threads
+/// made new ones and waited for each: 8,482 in a run of 400 s, 23 s of waits
+/// (find-1). After Darner's `reserve` (chunks made ahead, GPL-3.0-or-later).
+/// Ours: the thread is woken when the stock runs low rather than on a clock,
+/// and stops while the PC is at the end of its memory.
+fn chunks_ahead() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| std::env::var("VICTORY_CHUNKS_AHEAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64).min(512)) << 20
+}
+
+/// Wakes the chunk maker.
+static MAKER: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+/// Chunks taken from the stock made ahead, and made by the maker.
+static AHEAD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn wake_maker() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory chunk maker".into()).spawn(chunk_maker);
+    });
+    *MAKER.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    MAKER.1.notify_one();
+}
+
+fn chunk_maker() {
+    loop {
+        {
+            let mut woken = MAKER.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*woken {
+                woken = MAKER.1.wait_timeout(woken, std::time::Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+                if !*woken {
+                    // (Also on its own now and then, after a trim.)
+                    break;
+                }
+            }
+            *woken = false;
+        }
+        let Some(host) = host() else { continue };
+        while !crate::residency::critical_commit()
+            && spare_of(SCRATCH_CHUNK).lock().unwrap_or_else(|e| e.into_inner()).bytes < chunks_ahead()
+        {
+            let Some((buffer, data)) = host.upload_buffer(SCRATCH_CHUNK) else { break };
+            name(&buffer, || "list scratch".into());
+            ALIVE[1].fetch_add(1, Ordering::Relaxed);
+            ALIVE[2].fetch_add(SCRATCH_CHUNK, Ordering::Relaxed);
+            AHEAD[1].fetch_add(1, Ordering::Relaxed);
+            let chunk = Chunk { buffer, data: data as usize };
+            let most = scratch_spare_limit().max(chunks_ahead());
+            if let Some(back) = spare_of(SCRATCH_CHUNK).lock().unwrap_or_else(|e| e.into_inner()).give(chunk, SCRATCH_CHUNK, most) {
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(SCRATCH_CHUNK, Ordering::Relaxed);
+                drop(back);
+                break;
+            }
+            ALIVE[3].fetch_add(1, Ordering::Relaxed);
+            ALIVE[4].fetch_add(SCRATCH_CHUNK, Ordering::Relaxed);
+        }
+    }
+}
+
+/// For the 5 s line: chunks taken ready, and made ahead.
+pub(crate) fn chunks_ahead_line() {
+    let [taken, made] = [0, 1].map(|i| AHEAD[i].swap(0, Ordering::Relaxed));
+    if taken + made > 0 {
+        tracing::info!("list scratch made ahead (VICTORY_CHUNKS_AHEAD_MB): {made} made, {taken} taken ready");
+    }
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 #[track_caller]
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = spare_of(size).lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+    let ahead = scratch_pool() && size == SCRATCH_CHUNK && chunks_ahead() > 0;
+    if scratch_pool() {
+        let (got, left) = {
+            let mut spare = spare_of(size).lock().unwrap_or_else(|e| e.into_inner());
+            let got = spare.take(size);
+            (got, spare.bytes)
+        };
+        if ahead && left < chunks_ahead() / 2 {
+            wake_maker();
+        }
+        if let Some(chunk) = got {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            if ahead {
+                AHEAD[0].fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(chunk);
+        }
     }
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
@@ -2519,7 +2601,8 @@ fn trim_spare_chunks() {
     });
     let floor = if crate::residency::critical_commit() { 0 } else { floor };
     for spare in &SPARE {
-        trim_spare(spare, floor);
+        // (Never under the stock made ahead.)
+        trim_spare(spare, if floor > 0 { floor.max(chunks_ahead()) } else { 0 });
     }
 }
 
@@ -10030,6 +10113,7 @@ impl Meter {
             );
             crate::texture::hoist::line();
             heap_order::line();
+            chunks_ahead_line();
             crate::descriptor::tiny::line();
             if let Some(line) = crate::shadow::find_index_line() {
                 tracing::info!("{line}");

@@ -85,12 +85,23 @@ unsafe impl Send for Held {}
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether full waits with nothing to wait for are left out
+/// ([`Rec::full_wait`]; `VICTORY_QUIET_WAITS=0`: not).
+pub(crate) fn quiet_waits() -> bool {
+    crate::toggled!("VICTORY_QUIET_WAITS")
+}
+
+/// Since the last frame-rate line: full waits recorded, and left out.
+static WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     /// A compute list: states are made compute-legal (`crate::host::compute_legal`).
     compute: bool,
     any: AtomicBool,
     held: Mutex<Held>,
+    /// The list was used for anything but barriers since the last full wait.
+    used: AtomicBool,
 }
 
 impl Rec {
@@ -102,7 +113,34 @@ impl Rec {
             compute,
             any: AtomicBool::new(false),
             held: Mutex::new(Held::default()),
+            used: AtomicBool::new(true),
         }
+    }
+
+    /// A wait for every earlier shader write (an unordered access barrier on
+    /// every resource). Left out when nothing at all was recorded in the list
+    /// since the last one (`VICTORY_QUIET_WAITS=0`: never left out).
+    ///
+    /// After Darner's QUIET_WAITS and WAIT_SHARE (GPL-3.0-or-later), which
+    /// decide from the title's calls which ones write. Ours decides at the
+    /// list itself: every use of the list for anything but a barrier goes
+    /// through `Deref` and counts, so no work of ours or of the title's
+    /// can be missed, and a wait is only left out where it has nothing to
+    /// wait for. Returns whether it was recorded.
+    ///
+    /// # Safety
+    /// An open list.
+    pub(crate) unsafe fn full_wait(&self) -> bool {
+        if quiet_waits() && !self.used.swap(false, Relaxed) {
+            WAITS[1].fetch_add(1, Relaxed);
+            return false;
+        }
+        self.used.store(false, Relaxed);
+        WAITS[0].fetch_add(1, Relaxed);
+        let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+        // SAFETY: the caller's; no resource named.
+        unsafe { self.barriers(&[barrier]) };
+        true
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -241,6 +279,9 @@ impl std::ops::Deref for Rec {
 
     /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
+        if !self.used.load(Relaxed) {
+            self.used.store(true, Relaxed);
+        }
         if self.any.load(Relaxed) {
             self.flush();
         }
@@ -250,6 +291,10 @@ impl std::ops::Deref for Rec {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    let [kept, left] = [0, 1].map(|i| WAITS[i].swap(0, Relaxed) as f64 / frames);
+    if kept + left > 0.0 {
+        tracing::info!("full GPU waits per frame: {kept:.0} recorded, {left:.0} left out with nothing to wait for (VICTORY_QUIET_WAITS)");
+    }
     let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if asked > 0.0 {
         tracing::info!(

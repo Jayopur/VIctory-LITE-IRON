@@ -299,12 +299,13 @@ Your asks: world and skin flicker, black skin, stutter, memory, and a deep look 
 | Only the changed 4 KiB of a page go up (after Darner 8f9a6c0). Ours: each copy tracks whether looking saves anything and stops looking where it does not | `VICTORY_TAKE_BLOCKS` (on) | FPS change not measurable (within ±3%) |
 | Fixes in the upload worker (newer refreshes kept, failed copies retried) and REPLACED waits (after Darner cc3a00d, 3b2560f) | — | no crashes since |
 | Crash fixed: aliasing barrier on a texture that is not placed | — | 0x80070057 gone |
+| Skip a GPU wait when nothing was recorded since the last one (after Darner QUIET_WAITS/WAIT_SHARE). Ours: decided at the list itself, so no work can be missed | `VICTORY_QUIET_WAITS` (on) | 30-100 of ~700 waits a frame skipped; same-run A/B frame time 0.991 vs 1.009 (about -1.5%, ~1 ms) |
+| Upload buffers made ahead on a helper thread (after Darner `reserve`). Ours: woken when the stock runs low, stops near the memory limit | `VICTORY_CHUNKS_AHEAD_MB=64` (on) | list threads made 4 MiB buffers 858 times (2.6 s of waits) instead of 8,482 (23 s) in 400 s |
 | Pop watch counted nothing in the world (it skipped composited frames and 10-bit pictures) | — | fixed; all counts above are after the fix |
 
 Measured, not adopted:
 - Cutting lighting, effects or texture size: no FPS gain (half-rate lighting was worse). Ray tracing is off.
 - Delaying the sound (`VICTORY_AUDIO_DELAY_MS`): has no effect; the game does not play through the path we hook. Darner has no fix either. Most likely cause: the low frame rate.
-- Darner's fewer GPU waits (QUIET_WAITS, WAIT_SHARE): not ported; our replay showed removing all such waits saves at most ~1.5-2 ms.
 
 Still open, in order:
 1. Darner's page buffers (`PAGE_BUFFERS=3`, 3,250 lines): their copies take memory page by page; 2.3-2.9 GB less RAM and shared memory on 16 GB PCs. Big port, its own project.
