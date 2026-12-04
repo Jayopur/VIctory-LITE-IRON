@@ -71,6 +71,9 @@ enum Ev {
     /// Bound by name for a shader to read, or copied.
     Bound(Img),
     Unordered(Img),
+    /// A shader that picks views by an index it computes: it may read any
+    /// image that is readable then.
+    Picks,
 }
 
 /// What a list recorded, in order.
@@ -236,6 +239,17 @@ pub(crate) fn draw(
     }
 }
 
+/// A shader that picks views by an index is bound.
+pub(crate) fn picks(list: &crate::host::HostList) {
+    if !on() {
+        return;
+    }
+    let mut log = lock(&list.images);
+    if !matches!(log.events.last(), Some(Ev::Picks)) {
+        log.events.push(Ev::Picks);
+    }
+}
+
 /// The pass ends here (a dispatch, or the list closes).
 pub(crate) fn leave(list: &crate::host::HostList) {
     if on() {
@@ -253,6 +267,8 @@ struct Life {
     frame: u64,
     first: u64,
     last: u64,
+    /// As `last`, with the shaders that pick by index counted as readers.
+    maybe: u64,
 }
 
 struct Pass {
@@ -289,6 +305,7 @@ struct State {
     unordered: HashSet<Img>,
     seen: HashMap<Img, u64>,
     spans: Vec<(u64, u64, u64)>,
+    spans_maybe: Vec<(u64, u64, u64)>,
     frame: u64,
     seq: u64,
     /// Since the last report: frames, passes, draws, µs of passes, µs whose
@@ -298,7 +315,7 @@ struct State {
     /// images nothing has used so far.
     n: [u64; 11],
     used: HashSet<Img>,
-    room: [u64; 3],
+    room: [u64; 5],
     learned: usize,
 }
 
@@ -342,6 +359,10 @@ impl State {
             let bytes = self.meta.get(&i).map_or(0, |m| m.bytes);
             self.spans.push((life.first, life.last, bytes));
         }
+        if life.began && life.frame == self.frame_of(life.maybe) {
+            let bytes = self.meta.get(&i).map_or(0, |m| m.bytes);
+            self.spans_maybe.push((life.first, life.maybe, bytes));
+        }
         for (id, _) in life.passes {
             if let Some(p) = self.passes.get_mut(&id) {
                 p.left = p.left.saturating_sub(1);
@@ -362,11 +383,12 @@ impl State {
             let mut touch = |lives: &mut HashMap<Img, Life>, i: Img| {
                 let l = lives.entry(i).or_default();
                 l.last = at;
+                l.maybe = at;
             };
             match e {
                 Ev::Clear(i) => {
                     self.over(i);
-                    self.lives.insert(i, Life { began: true, frame, first: at, last: at, ..Life::default() });
+                    self.lives.insert(i, Life { began: true, frame, first: at, last: at, maybe: at, ..Life::default() });
                 }
                 Ev::Used(i) => {
                     self.used.insert(i);
@@ -378,6 +400,11 @@ impl State {
                     let l = self.lives.get_mut(&i).expect("just there");
                     (l.used, l.bound) = (true, true);
                     self.used.insert(i);
+                }
+                Ev::Picks => {
+                    for l in self.lives.values_mut().filter(|l| l.used) {
+                        l.maybe = at;
+                    }
                 }
                 Ev::Unordered(i) => {
                     self.unordered.insert(i);
@@ -443,21 +470,23 @@ impl State {
         std::mem::swap(now, before);
         self.sigs[0].clear();
         // Lives that ended this frame, and how much memory they need at once.
-        let mut steps: Vec<(u64, i64)> = Vec::new();
-        for &(a, b, bytes) in &self.spans {
-            steps.push((a, bytes as i64));
-            steps.push((b + 1, -(bytes as i64)));
+        for (spans, into) in [(&mut self.spans, 0), (&mut self.spans_maybe, 3)] {
+            let mut steps: Vec<(u64, i64)> = Vec::new();
+            for &(a, b, bytes) in spans.iter() {
+                steps.push((a, bytes as i64));
+                steps.push((b + 1, -(bytes as i64)));
+            }
+            steps.sort_unstable();
+            let (mut held, mut most) = (0i64, 0i64);
+            for (_, d) in steps {
+                held += d;
+                most = most.max(held);
+            }
+            self.room[into] += spans.iter().map(|s| s.2).sum::<u64>();
+            self.room[into + 1] += most as u64;
+            spans.clear();
         }
-        steps.sort_unstable();
-        let (mut held, mut most) = (0i64, 0i64);
-        for (_, d) in steps {
-            held += d;
-            most = most.max(held);
-        }
-        self.room[0] += self.spans.iter().map(|s| s.2).sum::<u64>();
-        self.room[1] += most as u64;
         self.room[2] += 1;
-        self.spans.clear();
         // What never ended (its image is not cleared again) goes.
         let old = NEXT.load(Relaxed).saturating_sub(20_000);
         self.passes.retain(|&id, _| id >= old);
@@ -552,7 +581,7 @@ pub(crate) fn presented() {
     tracing::warn!(
         "drawing watched, per frame: {:.1} passes, {:.0} draws, {:.1} ms on the card; settled {:.1} ms, of it followed from a clear of all targets {:.1} ms; into images nothing has used {:.2} ms; nobody reads {:.2} ms, \
          announced as read but never bound by name {:.2} ms (an upper bound); asked the same as a frame before {:.2} ms (an upper bound); \
-         {:.2} ms in passes whose shaders store; images drawn lately {} ({} MB); lives inside one frame need {:.0} MB, {:.0} MB if they shared memory; \
+         {:.2} ms in passes whose shaders store; images drawn lately {} ({} MB); lives inside one frame need {:.0} MB, {:.0} MB if they shared memory; with shaders that pick by index counted as readers {:.0} MB, {:.0} MB if shared; \
          made for shaders to write and not written so far: {} MB; {} kinds of pass known from earlier runs, {} now",
         n[1] as f64 / f,
         n[2] as f64 / f,
@@ -568,6 +597,8 @@ pub(crate) fn presented() {
         lately.iter().map(|m| m.bytes).sum::<u64>() >> 20,
         room[0] as f64 / room[2].max(1) as f64 / 1048576.0,
         room[1] as f64 / room[2].max(1) as f64 / 1048576.0,
+        room[3] as f64 / room[2].max(1) as f64 / 1048576.0,
+        room[4] as f64 / room[2].max(1) as f64 / 1048576.0,
         unused >> 20,
         s.learned,
         s.facts.len()

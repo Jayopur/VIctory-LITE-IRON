@@ -1754,6 +1754,11 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
+            if crate::images::on()
+                && (t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES) || !t.host.root_indexed_views.is_empty())
+            {
+                crate::images::picks(list);
+            }
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
