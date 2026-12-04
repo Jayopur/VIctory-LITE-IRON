@@ -307,10 +307,13 @@ Measured, not adopted:
 - Cutting lighting, effects or texture size: no FPS gain (half-rate lighting was worse). Ray tracing is off.
 - Delaying the sound (`VICTORY_AUDIO_DELAY_MS`): has no effect; the game does not play through the path we hook. Darner has no fix either. Most likely cause: the low frame rate.
 
+- Small savings stacked (2026-12-04): MIRROR_FOLD=1 + TITLE_PRIORITY_MAX=0 + NONCOHERENT_NO_BACK=1 + CARD_AWAKE=0 on top of the defaults: 12.7 and 12.0 FPS against 11.9 and 12.7 without (400 s each, alternated). No gain together; not adopted.
+- Pre-warming shaders: already done. 0 programs are built during play (disk cache); the slow start is the world streaming in (up to 58 MB of copies a frame while loading).
+
 Still open, in order:
 1. Darner's page buffers (`PAGE_BUFFERS=3`, 3,250 lines): their copies take memory page by page; 2.3-2.9 GB less RAM and shared memory on 16 GB PCs. Big port, its own project.
 2. Startup: black screen and slow first minute (preload shaders and textures).
-3. Not yet measured: `VICTORY_TITLE_PRIORITY_MAX=0`, `VICTORY_NONCOHERENT_NO_BACK=1`, `CARD_AWAKE=0`.
+3. (Measured 2026-12-04, see above.)
 4. Profile-guided build (Darner 88884ee): needs the llvm-tools download.
 5. A long run (17+ min) to check memory growth.
 
