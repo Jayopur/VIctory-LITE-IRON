@@ -310,8 +310,19 @@ Measured, not adopted:
 - Small savings stacked (2026-12-04): MIRROR_FOLD=1 + TITLE_PRIORITY_MAX=0 + NONCOHERENT_NO_BACK=1 + CARD_AWAKE=0 on top of the defaults: 12.7 and 12.0 FPS against 11.9 and 12.7 without (400 s each, alternated). No gain together; not adopted.
 - Pre-warming shaders: already done. 0 programs are built during play (disk cache); the slow start is the world streaming in (up to 58 MB of copies a frame while loading).
 
+**Memory saver (2026-12-04), after Darner's page buffers (`PAGE_BUFFERS=3`).** `sparse.rs`, `VICTORY_SPARSE_WINDOWS=1` (off by default).
+- First measured what it could free (`VICTORY_ZERO_CENSUS=1`, empty-page count every 30 s). Run zeros-2 and sparse-off-1: windows the card reads from PC memory 1.3-3.1 GB, about half of it pages of zeros (0.6-1.5 GB). PC-side mirrors of card copies: 578 MB, 465-500 MB of it zeros (not touched by this port yet).
+- How it works: a big window (1 MB+) that would be one buffer in PC memory becomes a reserved buffer. A 64 KB piece gets memory only when non-zero bytes are written into it. Refreshes write straight into that memory, with no CPU-side copy. The first time shaders write the window, it becomes an ordinary full copy for good.
+- Ours differs from Darner's in two ways. (1) A piece that gets memory is filled only with the bytes asked for, not the whole piece from game memory. (2) Each window owns its memory blocks (256 KB each) and they go when the window goes. Shared 64 MB or 4 MB blocks were tried first: leftover pieces kept them half empty, so 600 MB was wasted and nothing was saved (runs sparse-3, sparse-4).
+- Bugs found on the way: windows were never let go (the saver held one more link to the buffer, and the let-go check counted links). Fixed.
+- Result (240 s runs): shared memory 4.21 GB with it on (sparse-6), 4.56 and 4.76 GB off (sparse-off-2, sparse-off-1): **0.35-0.55 GB less**. STEADY 10.2 FPS on, 10.5 and 11.0 off: inside the noise. About 28,000 tile-mapping calls in 4 minutes, ~1 ms a frame of the submitting thread.
+- Not proven safe: one of six runs (sparse-5) ended after 2.5 minutes with no error in the log and no crash record. Not seen again. Needs a long run before it goes on by default.
+- Smaller than Darner's 2.3-2.9 GB because this scene has 1.3-3 GB of such windows, not their 7.6 GB.
+
+**Card time by kind of shader (run deep-2, 68 ms of card time listed per frame):** compute 37.2 ms (230 programs), mesh+pixel 16.1 ms (103), vertex+pixel 7.0 ms (46), depth-only mesh 2.3 ms (21). The game names no program as lighting, culling, animation or effects; they show only as code numbers. Most of that work is compute. Re-using or skipping it was measured before: drawing passes at most 0.3 ms (#53), compute at most 1-2 ms (#44). Shader compile options: none gave a real gain (the "with" half of each test is ~1.4 ms faster even when 0 shaders change, so the measured gains are the order of the test).
+
 Still open, in order:
-1. Darner's page buffers (`PAGE_BUFFERS=3`, 3,250 lines): their copies take memory page by page; 2.3-2.9 GB less RAM and shared memory on 16 GB PCs. Big port, its own project.
+1. Memory saver: a long run to settle the one early stop; then the PC-side mirrors of card copies (465-500 MB of zeros); then on by default.
 2. Startup: black screen and slow first minute (preload shaders and textures).
 3. (Measured 2026-12-04, see above.)
 4. Profile-guided build (Darner 88884ee): needs the llvm-tools download.

@@ -1608,7 +1608,6 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     {
         with_state(this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
             {
                 // The shapes of the title's calls, each once.

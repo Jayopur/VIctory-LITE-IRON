@@ -6511,6 +6511,7 @@ impl Host {
         };
         // (Ahead of what goes up, which depends on where tiles are.)
         crate::pages::tick(&self.device, &self.queue);
+        crate::sparse::map_pending(&self.queue);
         let card = self.card_before(&declared, &picked, flown);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -6533,6 +6534,8 @@ impl Host {
         prep_parts.part(5);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
+        // Sparse windows: tiles given memory by this submission's refreshes, mapped ahead of its lists.
+        crate::sparse::map_pending(&self.queue);
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -10115,6 +10118,7 @@ impl Meter {
             heap_order::line();
             chunks_ahead_line();
             crate::descriptor::tiny::line();
+            crate::sparse::line();
             if let Some(line) = crate::shadow::find_index_line() {
                 tracing::info!("{line}");
             }

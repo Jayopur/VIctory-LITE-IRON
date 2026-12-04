@@ -115,6 +115,8 @@ pub(crate) struct Shadow {
     /// place (the card does not read title memory), though nothing is
     /// refreshed, snapshotted or landed for it either.
     mirrored: bool,
+    /// A sparse window (`crate::sparse`): tiles get memory only where bytes are not zeros.
+    sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM
@@ -123,6 +125,16 @@ pub(crate) struct Shadow {
 enum CardCpu {
     Gpu(ID3D12Resource),
     Cpu(#[allow(dead_code)] Box<[u8]>),
+    /// A sparse window's CPU side (`crate::sparse`): address space with no RAM until written.
+    Lazy(*mut u8),
+}
+
+impl Drop for CardCpu {
+    fn drop(&mut self) {
+        if let Self::Lazy(p) = self {
+            crate::sparse::lazy_free(*p);
+        }
+    }
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2845,7 +2857,9 @@ impl Drop for Shadow {
             crate::pages::gone(&self.buffer);
         }
         if let Some(card) = &mut self.card {
-            if window {
+            if self.sparse.is_some() {
+                // (Never counted with the windows on the card.)
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3191,7 +3205,8 @@ pub(crate) fn let_go_idle() {
             .filter(|(_, s)| {
                 Arc::strong_count(s) == names.get(&Arc::as_ptr(s)).copied().unwrap_or(1)
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                    // (A sparse window's own record holds its buffer once more, to map tiles.)
+                    && crate::host::references(&s.buffer) == 1 + u32::from(s.sparse.is_some())
             })
             .map(|(key, _)| *key)
             .collect();
@@ -3421,6 +3436,7 @@ impl Shadow {
             mapped: false,
             place: None,
             mirrored: false,
+            sparse: None,
         }
     }
 
@@ -3441,6 +3457,10 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // A sparse window shaders write stops being sparse, for good.
+        if let Some(sparse) = &self.sparse {
+            sparse.end(self.data);
+        }
         crate::heat::card_write(address, len.min(self.left(address)));
         // Over the pool's mirror: shaders write the card's memory. The copy
         // is written (copies from it go on the card, constants are copied on
@@ -3510,6 +3530,9 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        if let Some(sparse) = &self.sparse {
+            sparse.end(self.data);
+        }
         self.usage[3].fetch_add(len as u64, Ordering::Relaxed);
         crate::heat::card_write(address as u64, len as u64);
         if self.place.is_some() {
@@ -4511,6 +4534,11 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        // A sparse window (`crate::sparse`) has no CPU side to compare with:
+        // `copy` writes its tiles.
+        if self.sparse.as_ref().is_some_and(|s| s.direct()) {
+            return self.copy(from, to);
+        }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && !crate::host::upcheck::on() {
                 // Not where shaders write: the card's side may hold what the
@@ -4563,6 +4591,14 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // A sparse window: straight into its tiles, nothing to send.
+        if from < to
+            && let Some(sparse) = &self.sparse
+            && sparse.write(from - start, to - start, from as *const u8, true)
+        {
+            self.changed(from - start, to - start);
+            return to - from;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -4609,6 +4645,10 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
+        // A sparse window's tiles are written straight; its CPU side is not the source.
+        if self.sparse.as_ref().is_some_and(|s| s.direct()) {
+            return;
+        }
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
         if runs.peek().is_none() {
             return;
@@ -4642,7 +4682,11 @@ impl Shadow {
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
-        if self.card.is_some() {
+        if let Some(sparse) = &self.sparse
+            && sparse.write(from, to, bytes.as_ptr(), false)
+        {
+            // (A sparse window: into its tiles.)
+        } else if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -4683,7 +4727,7 @@ impl Shadow {
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let staging = match &card.cpu {
             CardCpu::Gpu(res) => res,
-            CardCpu::Cpu(_) => &self.buffer,
+            CardCpu::Cpu(_) | CardCpu::Lazy(_) => &self.buffer,
         };
         Some((staging, before, card.size))
     }
@@ -6136,6 +6180,38 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // Placed by page (`crate::pages`): the CPU's side in a heap of its own,
     // shaders' side a buffer over the same memory.
     let paged = if crate::pages::wanted(start, len) && cards() && host().is_some_and(|h| h.card_ready()) { crate::pages::window(len) } else { None };
+    let card_side = || (!crate::heat::keeps_off_card(start, len) && crate::heat::window_may(start, len)).then(|| window_card_for(len)).flatten().or_else(|| engine_card(start, len, len, true));
+    // Sparse windows (`crate::sparse`): a window that would lie whole in the
+    // PC's memory takes memory only for tiles that hold something. Where it
+    // goes is decided first, so no whole buffer is made for it.
+    let mut decided: Option<Option<ID3D12Resource>> = None;
+    if paged.is_none() && crate::sparse::on() && len >= crate::sparse::floor() {
+        let side = card_side();
+        if side.is_none()
+            && let Some((buffer, sparse, data)) = crate::sparse::make(len)
+        {
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, sparse"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+            shadow.window = true;
+            shadow.sparse = Some(sparse);
+            shadow.card = Some(Card {
+                cpu: CardCpu::Lazy(data),
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                size: len,
+            });
+            let shadow = crate::usage::registered(Arc::new(shadow));
+            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            return Some(shadow);
+        }
+        decided = Some(side);
+    }
     let (by_page, buffer, data) = match paged {
         Some((seen, side, data)) => (Some(seen), side, data),
         None => {
@@ -6151,7 +6227,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             Some(seen)
         }
-        None => (!crate::heat::keeps_off_card(start, len) && crate::heat::window_may(start, len)).then(|| window_card_for(len)).flatten().or_else(|| engine_card(start, len, len, true)),
+        None => decided.unwrap_or_else(card_side),
     };
     let (buffer, card) = match on_card {
         Some(on_card) => {
@@ -6273,7 +6349,8 @@ pub(crate) fn pin_hot() {
         }
         bytes += cost;
         want.push((s.start as usize, s.len as usize));
-        if !s.data.is_null() {
+        // (A sparse window's CPU side holds nothing to keep: locking it would fill it.)
+        if !s.data.is_null() && s.sparse.is_none() {
             want.push((s.data as usize, s.len as usize));
         }
     }
@@ -6616,4 +6693,86 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// Empty-page count (`VICTORY_ZERO_CENSUS=1`, off by default): every 30 s, on a thread of
+/// its own, for every live copy, how many of its 64 KiB pages hold only zeros, by where its
+/// CPU side lives. What is all zeros is what Darner's memory saver (`PAGE_BUFFERS=3`) would
+/// not give memory to, so this says what porting it would free before it is ported.
+pub(crate) mod zeros {
+    use super::{CardCpu, Shadow};
+    use std::sync::{Arc, Mutex, Weak};
+
+    static LIVE: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_ZERO_CENSUS").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    pub(crate) fn born(shadow: &Arc<Shadow>) {
+        if !on() {
+            return;
+        }
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.push(Arc::downgrade(shadow));
+        if live.len() % 4096 == 0 {
+            live.retain(|w| w.strong_count() > 0);
+        }
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("zero census".into()).spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                count();
+            });
+        });
+    }
+
+    /// Whether 64 KiB at `p` (or less, `len`) are all zeros.
+    fn empty(p: *const u8, len: usize) -> bool {
+        // SAFETY: a live copy's CPU side, read only; a racing write only makes the count rough.
+        let bytes = unsafe { std::slice::from_raw_parts(p, len) };
+        let (head, words, tail) = unsafe { bytes.align_to::<u64>() };
+        head.iter().all(|&b| b == 0) && words.iter().all(|&w| w == 0) && tail.iter().all(|&b| b == 0)
+    }
+
+    fn count() {
+        let live: Vec<Arc<Shadow>> = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+        // By kind: [copies, bytes, empty bytes]. Kinds: 0 one side in PC memory (window),
+        // 1 one side in PC memory (title buffer), 2 card copy with a PC-memory CPU side,
+        // 3 card copy with a private RAM CPU side, 4 other (in place, mirrored, mapped).
+        let mut sums = [[0u64; 3]; 5];
+        let started = std::time::Instant::now();
+        for s in &live {
+            let other = s.mapped || s.place.is_some() || s.mirrored || s.data.is_null() || s.sparse.is_some();
+            let kind = match &s.card {
+                _ if other => 4,
+                None => usize::from(!s.window),
+                Some(c) => match c.cpu {
+                    CardCpu::Gpu(_) => 2,
+                    CardCpu::Cpu(_) | CardCpu::Lazy(_) => 3,
+                },
+            };
+            sums[kind][0] += 1;
+            sums[kind][1] += s.len;
+            if kind == 4 {
+                continue;
+            }
+            let mut at = 0u64;
+            while at < s.len {
+                let n = (s.len - at).min(64 << 10);
+                // SAFETY: inside the copy's CPU side.
+                if empty(unsafe { s.data.add(at as usize) }, n as usize) {
+                    sums[kind][2] += n;
+                }
+                at += n;
+            }
+        }
+        let mb = |b: u64| b as f64 / (1 << 20) as f64;
+        let name = ["windows in PC memory", "buffers in PC memory", "card copies, PC-memory CPU side", "card copies, RAM CPU side", "other"];
+        let parts: Vec<String> = (0..5)
+            .map(|k| format!("{}: {} copies {:.0} MB, {:.0} MB of it empty pages", name[k], sums[k][0], mb(sums[k][1]), mb(sums[k][2])))
+            .collect();
+        tracing::warn!("zero census ({} ms): {}", started.elapsed().as_millis(), parts.join("; "));
+    }
 }

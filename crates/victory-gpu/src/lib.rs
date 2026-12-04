@@ -43,6 +43,7 @@ pub use engine::gathered as operative_gathered;
 mod tags;
 /// Copies' busy tiles on the card, the others in the PC's memory.
 mod pages;
+mod sparse;
 /// The heat map's scores saved for the next session (the run's end).
 pub use heat::save_at_exit as save_heat_at_exit;
 mod heap;
