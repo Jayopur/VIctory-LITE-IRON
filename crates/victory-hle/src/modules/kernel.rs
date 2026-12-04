@@ -425,11 +425,36 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
+/// `VICTORY_TITLE_PRIORITY_MAX=n` (-1 to 2, off by default): every title thread
+/// held at `n` at most, but for "time critical" (the title's audio thread),
+/// which is kept. The title's job threads ask for "highest" and spin while
+/// they wait; above the thread that sends our frames and its helpers they
+/// take their processors from them. Ported from Darner (GPL-3.0).
+fn held_at_most(given: i32) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        let max = std::env::var("VICTORY_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|n| n.clamp(-1, 2));
+        if let Some(n) = max {
+            tracing::info!(n, "the title's thread priorities are capped (VICTORY_TITLE_PRIORITY_MAX), time critical kept");
+        }
+        max
+    });
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = held_at_most(priority);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }

@@ -241,7 +241,7 @@ impl Worker {
         }
     }
 
-    fn work(self) {
+    fn work(mut self) {
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -259,10 +259,21 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
-            }
-            finish(jobs);
+            let ran = match self.copy(&jobs, value) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "uploads ahead did not run: their textures are left to the lists that sample them");
+                    if let Some(host) = crate::host::host()
+                        && let Ok(new) = Self::new(&host.device, self.queue.clone())
+                    {
+                        // (A list that failed to close cannot be reset.)
+                        self = new;
+                        value = 0;
+                    }
+                    false
+                }
+            };
+            finish(jobs, ran);
         }
     }
 
@@ -283,6 +294,10 @@ impl Worker {
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            let done = self.fence.GetCompletedValue();
+            if done == u64::MAX || done < value {
+                return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into());
+            }
         }
         Ok(())
     }
@@ -315,11 +330,26 @@ impl Job {
 }
 
 /// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
+/// (Or did not, without `ran`: then nothing is marked uploaded, and the next
+/// list that samples the texture uploads it.)
+fn finish(jobs: Vec<Arc<Job>>, ran: bool) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        let staging = &job.staging;
+        if ran {
+            let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            // A list that waited too long for this (`listed`) keeps and
+            // refreshes the staging buffer itself: it clears `once` before
+            // it refreshes, under this lock. What it found newer must not be
+            // marked as uploaded (Darner cc3a00d, GPL-3.0): the old picture
+            // would stay until the title wrote the texture again.
+            if staging.once.load(Relaxed) {
+                staging.uploaded.store(true, Relaxed);
+                staging.dirty.store(false, Relaxed);
+                *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) = last.hash.map(|hash| (staging.first, hash));
+            }
+        } else {
+            staging.dirty.store(true, Relaxed);
+        }
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }

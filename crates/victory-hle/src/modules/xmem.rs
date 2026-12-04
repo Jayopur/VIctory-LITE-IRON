@@ -116,6 +116,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            noncoherent_no_back(u64::from(asked), flags, base as usize, size);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -197,8 +198,36 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    noncoherent_no_back(u64::from(asked), flags, at as usize, size);
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// `VICTORY_NONCOHERENT_NO_BACK=1` (off by default; ported from Darner and the Scarlett tree, GPL-3.0): graphics memory (GPU read-only, or written by the GPU but not asked
+/// to be kept coherent with the CPU's caches: no `PAGE_GRAPHICS_COHERENT`, 0x20000, per the
+/// GDK's XMemVirtualAlloc) is treated as write-combined memory is (`VICTORY_WC_NO_BACK`): what
+/// shaders write there is not copied back into title memory. On the console the CPU cannot
+/// rely on reading such GPU writes without cache maintenance of its own; the memory where it
+/// does is marked coherent (the 1.16 GB block). Measured there: frame 42.4-43.6 -> 39.6-39.8 ms.
+fn noncoherent_no_back(protect: u64, flags: u64, at: usize, size: usize) {
+    const GRAPHICS: u64 = 0x3; // XMEM_GRAPHICS (and the 32-bit form)
+    const COHERENT: u64 = 0x2_0000; // PAGE_GRAPHICS_COHERENT
+    // GPU access given now (read-only, read-write or execute): a reservation with none (0x801,
+    // the 32-bit heap's 0x1) is left alone; its parts are noted with their own protections.
+    const GPU_ACCESS: u64 = 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_NONCOHERENT_NO_BACK").is_some_and(|v| v == "1"));
+    if !on || at == 0 || size == 0 || flags & GRAPHICS != GRAPHICS || protect & COHERENT != 0 || protect & GPU_ACCESS == 0 {
+        return;
+    }
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = size >> 20,
+        protect = format_args!("{protect:#x}"),
+        flags = format_args!("{flags:#x}"),
+        "graphics memory not kept coherent: shader writes are not copied back (VICTORY_NONCOHERENT_NO_BACK)"
+    );
+    victory_gpu::title_memory_write_combined(at, size);
 }
 
 /// What the title asks its memory to be (the console's protection, with the

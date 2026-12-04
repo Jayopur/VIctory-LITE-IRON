@@ -284,6 +284,35 @@ Memory runs (room-a/off/b, mirror 64 MB + 2500 MB cap): 10.6 / 11.3 / 10.4 FPS a
 41. Re-test HIGH on a real 10 GB+ card: on the 4 GB laptop it runs out of graphics memory in the world (expected); the AMD tester also saw an early crash on HIGH, cause unknown until their log arrives.
 37. Lighting: (a) a world-space light cache, so light is remembered per area of the world, not guessed from the screen; (b) depth-based ambient occlusion for corners and contact shadows; (c) the game's own ray tracing, rebuilt every N frames at low resolution (risky on 4 GB). First step: you name the symptom (dark indoors, flat, shifts when turning, night), plus a screenshot.
 
+## Flicker, stutter and the two forks (2026-12-03)
+
+Your asks: world and skin flicker, black skin, stutter, memory, and a deep look at longroad and Darner, with each good find made better than theirs. Flicker is counted by the pop watch (`VICTORY_POP_WATCH`, diag build): a "blip" is a 16x16 block that changes for one frame only.
+
+| Item | Switch | Result |
+|---|---|---|
+| Stutter: 4 MiB spare upload buffers filled the spare store, so small uploads made new memory (131k a run, 218 s of waits) | small spares get their own store | 11,390 made, 30 s of waits; 11.8 -> 13.0 FPS (one run each) |
+| Black skin: our threads translate lists out of order; uploads and heap refreshes now go in submission order (after Darner 623f176) | `VICTORY_THIN_UPLOAD_ORDER`, `VICTORY_THIN_HEAP_ORDER` (on) | skin right in the pictures; ~57 of 72 passes per 5 s had to be waited for (<=20 ms each) |
+| Texture uploads first in each submission | `VICTORY_PRELUDE_UPLOADS=1` (now in Play-4GB and every tier) | with KEEP_SHOWN=2 and the orders: blip blocks per frame 2.42 -> 1.45 (popA vs popB) |
+| A slot keeps its old texture until the new one is ready | `VICTORY_KEEP_SHOWN=2` (now in Play-4GB and every tier) | part of the line above |
+| Small copy of the right texture instead of a blank or gray one (after Darner's "no neutral" tiny copies). Ours: a time limit per frame (6 ms), a cache by content, and the sharper old texture kept where it is the same kind | `VICTORY_TINY=2` (on), `VICTORY_TINY_MS` | same-run A/B: blip blocks -29%; slightly more small blur-to-sharp steps; frame time the same (ratio 0.996-1.004) |
+| Buffer lookup by an index, not a walk (after Darner 1f84fae). Ours: asks outside every buffer need no lock (about 265,000 a second) | `VICTORY_FIND_INDEX` (on) | correct; the old walk never missed in our game, so it was not a flicker cause; FPS change not measurable (within ±3%) |
+| Only the changed 4 KiB of a page go up (after Darner 8f9a6c0). Ours: each copy tracks whether looking saves anything and stops looking where it does not | `VICTORY_TAKE_BLOCKS` (on) | FPS change not measurable (within ±3%) |
+| Fixes in the upload worker (newer refreshes kept, failed copies retried) and REPLACED waits (after Darner cc3a00d, 3b2560f) | — | no crashes since |
+| Crash fixed: aliasing barrier on a texture that is not placed | — | 0x80070057 gone |
+| Pop watch counted nothing in the world (it skipped composited frames and 10-bit pictures) | — | fixed; all counts above are after the fix |
+
+Measured, not adopted:
+- Cutting lighting, effects or texture size: no FPS gain (half-rate lighting was worse). Ray tracing is off.
+- Delaying the sound (`VICTORY_AUDIO_DELAY_MS`): has no effect; the game does not play through the path we hook. Darner has no fix either. Most likely cause: the low frame rate.
+- Darner's fewer GPU waits (QUIET_WAITS, WAIT_SHARE): not ported; our replay showed removing all such waits saves at most ~1.5-2 ms.
+
+Still open, in order:
+1. Darner's page buffers (`PAGE_BUFFERS=3`, 3,250 lines): their copies take memory page by page; 2.3-2.9 GB less RAM and shared memory on 16 GB PCs. Big port, its own project.
+2. Startup: black screen and slow first minute (preload shaders and textures).
+3. Not yet measured: `VICTORY_TITLE_PRIORITY_MAX=0`, `VICTORY_NONCOHERENT_NO_BACK=1`, `CARD_AWAKE=0`.
+4. Profile-guided build (Darner 88884ee): needs the llvm-tools download.
+5. A long run (17+ min) to check memory growth.
+
 ## Ruled out (measured) or blocked
 
 | Item | Why |

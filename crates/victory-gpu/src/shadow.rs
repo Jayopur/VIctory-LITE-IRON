@@ -32,6 +32,8 @@ pub(crate) struct Shadow {
     landings: Mutex<Vec<u64>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
+    /// What looking for the changed 4 KiB saves here ([`Thrift`]).
+    thrift: Thrift,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
@@ -2235,6 +2237,73 @@ fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
 }
 
+/// Whether a copy in the card's memory that no shader writes sends up only the
+/// 4 KiB that changed of a page of 64 KiB that is written since
+/// (`VICTORY_TAKE_BLOCKS=0`: the page goes up whole).
+///
+/// After Darner (GPL-3.0-or-later, 8f9a6c0 by hingeowl, out of
+/// ProjectLeonida/mandy). Ours beyond it: looking costs a read of what the CPU
+/// side holds, and memory the title fills anew every frame never pays that
+/// back, so each copy keeps account of what looking saved ([`Thrift`]) and is
+/// only tried now and then while it saves nothing.
+fn take_blocks() -> bool {
+    crate::toggled!("VICTORY_TAKE_BLOCKS")
+}
+
+/// How much of what was looked at was left out lately, and when to look.
+struct Thrift {
+    /// In 256ths; a fresh copy starts as a saving one.
+    saved: std::sync::atomic::AtomicU32,
+    /// Takes not looked at since the last that was.
+    passed: std::sync::atomic::AtomicU32,
+}
+
+impl Default for Thrift {
+    fn default() -> Self {
+        Self { saved: 128.into(), passed: 0.into() }
+    }
+}
+
+impl Thrift {
+    /// Below this share it is not worth it.
+    const LEAST: u32 = 64;
+    /// One take in so many is looked at all the same.
+    const EVERY: u32 = 16;
+
+    fn look(&self) -> bool {
+        if self.saved.load(Ordering::Relaxed) >= Self::LEAST {
+            return true;
+        }
+        let again = self.passed.fetch_add(1, Ordering::Relaxed) + 1 >= Self::EVERY;
+        if again {
+            self.passed.store(0, Ordering::Relaxed);
+        }
+        again
+    }
+
+    fn looked(&self, same: usize, all: usize) {
+        if all > 0 {
+            let now = (same * 256 / all) as u32;
+            let was = self.saved.load(Ordering::Relaxed);
+            self.saved.store((was * 3 + now).div_ceil(4), Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn looking_stops_where_it_saves_nothing_and_comes_back() {
+    let thrift = Thrift::default();
+    for _ in 0..8 {
+        thrift.looked(0, 4096);
+    }
+    assert_eq!((0..Thrift::EVERY * 2).filter(|_| thrift.look()).count(), 2);
+    for _ in 0..3 {
+        thrift.looked(4096, 4096);
+    }
+    assert!((0..40).all(|_| thrift.look()));
+}
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2950,7 +3019,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -2958,13 +3027,13 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -3315,6 +3384,7 @@ impl Shadow {
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
+            thrift: Default::default(),
             width: Default::default(),
             buffer,
             data,
@@ -4368,12 +4438,15 @@ impl Shadow {
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    ///
+    /// With `all` every page is looked at so ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
+        let mut same = 0;
         // Runs of pages noted, and not noted (any more).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
@@ -4387,6 +4460,7 @@ impl Shadow {
                 if noted && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = noted || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -4413,6 +4487,7 @@ impl Shadow {
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
                     if title == held {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        same += next - at;
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
@@ -4423,6 +4498,9 @@ impl Shadow {
                 }
             }
         });
+        if all {
+            self.thrift.looked(same, to - from);
+        }
         to - from
     }
 
@@ -4434,8 +4512,13 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                // Not where shaders write: the card's side may hold what the
+                // CPU's does not, and the title's own bytes go over it whole.
+                let blocks = take_blocks() && !self.written.load(Ordering::Relaxed) && self.thrift.look();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };
@@ -5177,6 +5260,207 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
     map
 }
 
+/// The innermost buffer of `map` ([`BUFFERS`], locked) that holds
+/// `[address, end)`: by the index ([`find_index`]), or with it off by the
+/// walk of before, which gave up after 64 buffers.
+fn buffer_holder(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
+    if find_index::on() {
+        return find_index::find(map, address, end);
+    }
+    find_index::walk(map, address, end)
+}
+
+/// Which buffer holds an address, found in an index and not by a walk
+/// (`VICTORY_FIND_INDEX=0`: the walk).
+///
+/// After Darner (GPL-3.0-or-later, 1f84fae by IridiumLotus): the map's keys in
+/// order with a tree of the greatest end over them, a dozen steps however many
+/// buffers lie between. The walk looked at the last 64 that begin below and
+/// took none further back, so a range in a big buffer with more small ones
+/// inside than that counted as outside every buffer and was given a second
+/// copy of the same memory, which what shaders write in the first never
+/// reached.
+///
+/// Ours beyond it: the index is an immutable thing threads keep hold of until
+/// a buffer comes or goes, so an ask outside every buffer (a third of them,
+/// which nothing remembers) takes no lock at all.
+mod find_index {
+    use super::*;
+
+    /// Counts the buffers that came and went (under the map's write lock).
+    static CHANGED: AtomicU64 = AtomicU64::new(1);
+    /// The newest index and the count it was made at.
+    static NEWEST: std::sync::Mutex<(u64, Option<Arc<Index>>)> = std::sync::Mutex::new((0, None));
+    /// Asks by the index, and those the walk of 64 would have called outside;
+    /// asks outside answered without the lock; indexes made.
+    static DID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    pub(super) fn on() -> bool {
+        crate::toggled!("VICTORY_FIND_INDEX")
+    }
+
+    pub(super) fn changed() {
+        CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) struct Index {
+        /// The map's keys, in its order.
+        keys: Vec<(u64, usize)>,
+        /// Leaves from `size` on: each buffer's end (0 past the last); above
+        /// them the greater of the two below.
+        ends: Vec<u64>,
+        /// The leaves' count: a power of two.
+        size: usize,
+    }
+
+    impl Index {
+        pub(super) fn of(map: &BTreeMap<(u64, usize), Entry>) -> Self {
+            let size = map.len().next_power_of_two();
+            let mut ends = vec![0u64; 2 * size];
+            let mut keys = Vec::with_capacity(map.len());
+            for (at, (key, entry)) in map.iter().enumerate() {
+                keys.push(*key);
+                ends[size + at] = entry.end;
+            }
+            for node in (1..size).rev() {
+                ends[node] = ends[2 * node].max(ends[2 * node + 1]);
+            }
+            Self { keys, ends, size }
+        }
+
+        /// The last buffer that begins at or below `address` and ends at or
+        /// after `end` (above 0), and how many places back it lies.
+        pub(super) fn find(&self, address: u64, end: u64) -> Option<((u64, usize), usize)> {
+            let below = self.keys.partition_point(|key| *key <= (address, usize::MAX));
+            let last = self.size + below.checked_sub(1)?;
+            let mut node = last;
+            if self.ends[node] < end {
+                // Up, until what lies to the left of the way come holds one.
+                loop {
+                    if node == 1 {
+                        return None;
+                    }
+                    if node & 1 == 1 && self.ends[node - 1] >= end {
+                        node -= 1;
+                        break;
+                    }
+                    node >>= 1;
+                }
+                // Down to the last of them.
+                while node < self.size {
+                    node = if self.ends[2 * node + 1] >= end { 2 * node + 1 } else { 2 * node };
+                }
+            }
+            Some((*self.keys.get(node - self.size)?, last - node))
+        }
+    }
+
+    thread_local! {
+        /// The index this thread last used, and the count it was made at.
+        static MINE: std::cell::RefCell<(u64, Option<Arc<Index>>)> = const { std::cell::RefCell::new((0, None)) };
+    }
+
+    /// The last 64 that begin below.
+    pub(super) fn walk(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
+        map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+    }
+
+    pub(super) fn find(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
+        // (The count stands still while the map is locked.)
+        let count = CHANGED.load(Ordering::SeqCst);
+        let found = MINE.with(|mine| {
+            let mut mine = mine.borrow_mut();
+            if mine.0 != count || mine.1.is_none() {
+                let mut newest = NEWEST.lock().unwrap_or_else(|e| e.into_inner());
+                if newest.0 != count || newest.1.is_none() {
+                    *newest = (count, Some(Arc::new(Index::of(map))));
+                    DID[3].fetch_add(1, Ordering::Relaxed);
+                }
+                *mine = newest.clone();
+            }
+            mine.1.as_ref()?.find(address, end)
+        });
+        DID[0].fetch_add(1, Ordering::Relaxed);
+        let (key, back) = found?;
+        if back >= 64 {
+            DID[1].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(key)
+    }
+
+    /// Whether this thread's index is of now and says that no buffer holds
+    /// the range: no lock is taken.
+    pub(super) fn outside(address: u64, end: u64) -> bool {
+        if !on() {
+            return false;
+        }
+        MINE.with(|mine| {
+            let mine = mine.borrow();
+            let Some(index) = mine.1.as_ref().filter(|_| mine.0 == CHANGED.load(Ordering::SeqCst)) else { return false };
+            if index.find(address, end).is_some() {
+                return false;
+            }
+            DID[2].fetch_add(1, Ordering::Relaxed);
+            true
+        })
+    }
+
+    /// Asks, asks the walk would have missed, asks outside without the lock,
+    /// indexes made; since the last call.
+    pub(crate) fn line() -> Option<String> {
+        let [asks, missed, outside, made] = std::array::from_fn(|i| DID[i].swap(0, Ordering::Relaxed));
+        (asks + outside > 0).then(|| {
+            format!("buffer index: {asks} asks, {missed} of them past the 64 the walk looked at, {outside} outside every buffer without a lock, {made} indexes made")
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_index_finds_what_a_whole_walk_finds() {
+            let mut map = BTreeMap::new();
+            assert!(Index::of(&map).find(0x1000, 0x1040).is_none());
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let base = 0x7d00_0000_0000_u64;
+            let mut held = 0;
+            for round in 0..40 {
+                for _ in 0..60 {
+                    let start = base + (next() % 4096) * 64;
+                    let len = match next() % 8 {
+                        0 => 64 << 10,
+                        1 => 4 << 10,
+                        _ => 64 + (next() % 8) * 64,
+                    };
+                    map.insert((start, (next() % 50) as usize), Entry { end: start + len, shadow: None });
+                }
+                let gone: Vec<_> = map.keys().copied().filter(|_| next() % 9 == 0).collect();
+                for key in gone {
+                    map.remove(&key);
+                }
+                let index = Index::of(&map);
+                for _ in 0..2000 {
+                    let address = base - 512 + next() % (4096 * 64 + (80 << 10));
+                    let end = address + 1 + next() % 300;
+                    let want = map.range(..=(address, usize::MAX)).rev().find(|(_, e)| e.end >= end).map(|(k, _)| *k);
+                    assert_eq!(index.find(address, end).map(|f| f.0), want, "round {round}: {address:#x}..{end:#x}");
+                    held += usize::from(want.is_some());
+                }
+            }
+            assert!(held > 8_000 && 80_000 - held > 1_000, "{held}");
+        }
+    }
+}
+
+pub(crate) use find_index::line as find_index_line;
+
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
@@ -5236,30 +5520,32 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
         },
     );
+    find_index::changed();
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    if map.remove(&(start, resource)).is_some() {
+        find_index::changed();
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let map = buffers_read();
+    let key = buffer_holder(&map, address, address.checked_add(1)?)?;
+    map.get(&key).map(|e| (key.0, e.end - key.0))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -5388,7 +5674,8 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let map = buffers_read();
+    map.get(&buffer_holder(&map, address, end)?)?.shadow.clone()
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -5397,11 +5684,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    // Outside every buffer: known without the map's lock.
+    if find_index::outside(address, end) {
+        return loose(address, end, len <= 1, any);
+    }
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match buffer_holder(&map, address, end).and_then(|key| map.get(&key)) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some(Entry { shadow: Some(shadow), .. }) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -5416,13 +5707,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
+    let Some(key) = buffer_holder(&map, address, end) else {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
@@ -5668,8 +5953,8 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    let key = buffer_holder(&map, address, end)?;
+    map.get(&key).map(|e| (key.0, e.end - key.0))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address

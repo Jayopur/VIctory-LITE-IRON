@@ -2592,7 +2592,11 @@ pub(crate) fn let_go_idle() {
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
+            // (Also held only here: a slot that still shows the copy keeps it,
+            // and tiles of ours go back when it is dropped; Darner 3b2560f.)
+            replaced.drain(..).partition(|(at, made)| {
+                crate::host::long_ago(*at, 1000, IDLE_FRAMES) && crate::host::references(&made.0.texture) == 1
+            });
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
@@ -3645,7 +3649,7 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;

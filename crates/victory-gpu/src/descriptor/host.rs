@@ -143,6 +143,9 @@ pub(crate) struct HostHeap {
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
+    /// Per slot that shows a small copy of its texture (`super::tiny`): the
+    /// record it stands for; 0 else.
+    small: Vec<std::sync::atomic::AtomicU64>,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -1660,6 +1663,7 @@ impl HostHeap {
                 .collect(),
             made: Made::new(count as usize),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            small: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
@@ -2302,20 +2306,37 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => kin.kept(keep_shown()),
-            });
-            if shown == 0 || !kept {
+            let kin = old.map(|old| kin(&old, &view));
+            let kept = kin.is_some_and(|kin| kin.kept(keep_shown()));
+            // Another texture stands for it: rather a small copy of the right
+            // one, if it can be made (`super::tiny`).
+            let small = (shown != 0 && kept && kin == Some(Kin::Other) && super::tiny::mode() >= 2)
+                .then(|| super::tiny::show(&view, self.at(index)))
+                .flatten();
+            if let Some(small) = small {
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+                self.put(index);
+                self.clear_twin(index);
+                self.keep(index, Some(small));
+                self.small_is(index, key);
+            } else if shown == 0 && self.is_small(index, key) {
+                // (It shows its small copy.)
+            } else if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                let kept = neutral_for(&view, self.at(index));
+                let small = super::tiny::show(&view, self.at(index));
+                let (gray, tiny) = (small.is_none(), small.is_some());
+                let kept = small.or_else(|| neutral_for(&view, self.at(index)));
                 self.put(index);
                 self.clear_twin(index);
-                LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
+                LATE[3].fetch_add(u64::from(gray && kept.is_some()), Relaxed);
                 self.keep(index, kept);
+                if tiny {
+                    self.small_is(index, key);
+                }
             }
             stale
         };
@@ -2974,6 +2995,8 @@ impl HostHeap {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        // (Whoever shows a small copy says so after this.)
+        self.small_is(index, 0);
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3387,14 +3410,27 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
-            if kept.is_none() && !self.sampler {
+            // (Until it is made: a small copy of the texture, if it can be.)
+            if later && shown == 0 && !view.is_buffer() && self.is_small(index, key) {
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
+            let small = (later && !self.sampler && !view.is_buffer())
+                .then(|| super::tiny::show(&view, self.at(index)))
+                .flatten();
+            let tiny = small.is_some();
+            if kept.is_none() && small.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(small));
+            if tiny {
+                self.small_is(index, key);
+            }
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -3410,6 +3446,18 @@ impl HostHeap {
 
     /// Slot `index` is made from record `key` and stays so (0: not). Under
     /// the lock of `made`.
+    /// Slot `index` shows a small copy for the record `key`.
+    fn small_is(&self, index: u32, key: u64) {
+        if let Some(small) = self.small.get(index as usize) {
+            small.store(key, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether slot `index` shows a small copy for the record `key`.
+    fn is_small(&self, index: u32, key: u64) -> bool {
+        self.small.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
     fn quick_is(&self, index: u32, key: u64) {
         if let Some(quick) = self.quick.get(index as usize) {
             quick.store(key, std::sync::atomic::Ordering::Release);

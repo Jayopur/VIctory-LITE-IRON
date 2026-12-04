@@ -200,7 +200,7 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         ms: crate::host::now_ms(),
         causes: crate::descriptor::host::pop_causes(),
         phase: usize::from(crate::ab::pick("VICTORY_KEEP_SHOWN").unwrap_or(false))
-            + 2 * usize::from(crate::ab::pick("VICTORY_UPLOAD_AHEAD").unwrap_or(false)),
+            + 2 * usize::from(crate::ab::pick("VICTORY_TINY").or(crate::ab::pick("VICTORY_UPLOAD_AHEAD")).unwrap_or(false)),
     };
     let _ = to.send(job);
 }
@@ -266,7 +266,7 @@ fn judge(before: &[u8], now: &[u8], after: &[u8], quiet: &[f32]) -> (usize, Opti
 }
 
 /// `width * height` 8-bit RGBA (or BGRA) pixels made small.
-fn small(rows: &[u8], width: usize, height: usize, pitch: usize, bgra: bool) -> Vec<u8> {
+fn small(rows: &[u8], width: usize, height: usize, pitch: usize, bgra: bool, ten: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(WIDE * HIGH * 3);
     for y in 0..HIGH {
         for x in 0..WIDE {
@@ -275,7 +275,10 @@ fn small(rows: &[u8], width: usize, height: usize, pitch: usize, bgra: bool) -> 
                 for sx in 0..3 {
                     let px = ((x * 3 + sx) * 2 + 1) * width / (WIDE * 6);
                     let py = ((y * 3 + sy) * 2 + 1) * height / (HIGH * 6);
-                    let p = &rows[py.min(height - 1) * pitch + px.min(width - 1) * 4..][..3];
+                    let p = &rows[py.min(height - 1) * pitch + px.min(width - 1) * 4..][..4];
+                    let word = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    let of_ten = [0, 10, 20].map(|at| (word >> (at + 2)) as u8);
+                    let p = if ten { &of_ten[..] } else { &p[..3] };
                     for (s, v) in sum.iter_mut().zip(p) {
                         *s += u32::from(*v);
                     }
@@ -321,16 +324,20 @@ fn watch(from: &mpsc::Receiver<Job>) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let f = job.taken.footprint.Footprint;
-        let (rgba, bgra) = (matches!(f.Format.0, 27..=29), matches!(f.Format.0, 87 | 90 | 91));
+        let (rgba, bgra, ten) = (matches!(f.Format.0, 27..=29), matches!(f.Format.0, 87 | 90 | 91), matches!(f.Format.0, 23 | 24));
         let mut data = std::ptr::null_mut();
         // SAFETY: the copy has run; the mapping spans the footprint's rows.
         let rgb = unsafe {
-            if !(rgba || bgra) || job.taken.buffer.Map(0, None, Some(&mut data)).is_err() {
+            if !(rgba || bgra || ten) {
+                static ONCE: OnceLock<()> = OnceLock::new();
+                ONCE.get_or_init(|| tracing::warn!(format = f.Format.0, "pop watch: frames of this format are not looked at"));
+            }
+            if !(rgba || bgra || ten) || job.taken.buffer.Map(0, None, Some(&mut data)).is_err() {
                 WAITING.fetch_sub(1, Relaxed);
                 continue;
             }
             let rows = std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * f.Height as usize);
-            let rgb = small(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra);
+            let rgb = small(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra, ten);
             job.taken.buffer.Unmap(0, None);
             rgb
         };
@@ -380,7 +387,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
             told = crate::host::now_ms();
             for (n, s) in seen.iter().enumerate().filter(|(_, s)| s.frames > 0) {
                 tracing::info!(
-                    "pop watch, since the start, A/B VICTORY_KEEP_SHOWN {} VICTORY_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
+                    "pop watch, since the start, A/B VICTORY_KEEP_SHOWN {} VICTORY_TINY (or _UPLOAD_AHEAD) {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
                     n & 1,
                     n >> 1,
                     s.frames,
@@ -445,7 +452,7 @@ mod tests {
         assert_eq!(parse("10-20, 30.5-40"), vec![(10.0, 20.0), (30.5, 40.0)]);
         assert!(parse("x").is_empty());
         let rows: Vec<u8> = [1u8, 2, 3, 255].repeat(1280 * 720);
-        let out = small(&rows, 1280, 720, 1280 * 4, true);
+        let out = small(&rows, 1280, 720, 1280 * 4, true, false);
         assert_eq!((out.len(), &out[..3]), (WIDE * HIGH * 3, &[3u8, 2, 1][..]));
     }
 }

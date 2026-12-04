@@ -265,7 +265,9 @@ $Relief = @(
   @('Deeper submission queue for pipelining', 'VICTORY_SUBMIT_DEPTH', '128'),
   @('Descriptor pass at submission (game threads do not wait)', 'VICTORY_COMING_AT_SUBMIT', '1'),
   @('Arena refreshed from its writers (no guards there)', 'VICTORY_ARENA_UPLOAD', '1'),
-  @('Descriptor heap hooks (only changed slots are read)', 'VICTORY_HEAP_HOOKS', '1')
+  @('Descriptor heap hooks (only changed slots are read)', 'VICTORY_HEAP_HOOKS', '1'),
+  @('Texture uploads go first in their submission (fewer one-frame blanks)', 'VICTORY_PRELUDE_UPLOADS', '1'),
+  @('A texture slot keeps showing its old texture until the new one is ready', 'VICTORY_KEEP_SHOWN', '2')
 )
 $TierKeys = @('VICTORY_TEXTURE_MAX_DIM', 'VICTORY_TEXTURE_MAX_DIM_AUX', 'VICTORY_VRAM_BUDGET_MB', 'VICTORY_RENDER_SCALE',
   'VICTORY_DISPLAY_MODE', 'VICTORY_PIN_MB', 'VICTORY_WIDE_THREADS', 'VICTORY_TEXTURE_ROOM_PERCENT', 'VICTORY_TEXTURE_STAGE_MB',
@@ -308,7 +310,7 @@ $Tiers['SAFE'] = @{
 }
 $SteelFile = Join-Path $DataDir 'steel.json'
 # Raised whenever the tiers' settings change: a saved tier is applied again.
-$TierVersion = 8
+$TierVersion = 9
 
 # The PC's graphics memory (the largest card's; nvidia-smi, else the display
 # adapters' registry entries, which hold 64-bit sizes) and RAM, in GB.

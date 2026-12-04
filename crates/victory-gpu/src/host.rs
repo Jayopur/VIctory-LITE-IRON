@@ -2831,6 +2831,15 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Uploads other lists' texture passes recorded, claimed by this list's
+    /// prelude ahead of its own (`crate::texture::hoist`): held as long.
+    hoisted_uploads: Vec<crate::texture::PreludeUpload>,
+    /// The list left the frame's pass over the heap's buffers to another
+    /// one ([`heap_order`]).
+    skipped_heap_pass: bool,
+    /// How many texture passes were opened when the list closed
+    /// (`crate::texture::hoist`).
+    upload_mark: Option<u64>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -4301,6 +4310,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+pub(crate) mod heap_order;
 pub(crate) mod indirects;
 mod panel;
 mod place;
@@ -6148,6 +6158,15 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // With thin lists: the refreshes heap buffer passes found, once the
+        // passes this submission's lists may have skipped have ended, go in
+        // front of its first list's steps, before anything plans or asks
+        // about them ([`heap_order`]).
+        if let Some(first) = runs.first()
+            && heap_order::on()
+        {
+            heap_order::take_into(first, runs.iter().any(|r| r.deferred().skipped_heap_pass));
+        }
         for list in runs {
             crate::images::submitted(list);
         }
@@ -6302,11 +6321,34 @@ impl Host {
         }
         crate::server::steps::spent(crate::server::steps::What::Ahead, &mut clock);
         stage.next("submit: the lists' steps");
-        for list in runs {
+        // With thin lists: the uploads that texture passes recorded go on the
+        // prelude of the submission's first title list, ahead of that list's
+        // own (`crate::texture::hoist`; our list of steps done on the card,
+        // if any, samples no title texture).
+        let first_title_run = usize::from(own.is_some()).min(runs.len().saturating_sub(1));
+        let mut hoisted = if crate::texture::hoist::on() {
+            let before = runs[usize::from(own.is_some()).min(runs.len())..]
+                .iter()
+                .map(|r| r.deferred().upload_mark.unwrap_or(u64::MAX))
+                .max()
+                .unwrap_or(0);
+            crate::texture::hoist::take(before)
+        } else {
+            Vec::new()
+        };
+        for (run_index, list) in runs.iter().enumerate() {
+            let mut claimed = Vec::new();
+            if run_index == first_title_run && !hoisted.is_empty() {
+                claimed = list.claim_hoisted(&mut batch, std::mem::take(&mut hoisted));
+            }
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
-            let uploads = list.prelude_uploads(&mut batch);
+            // (None unless `VICTORY_PRELUDE_UPLOADS=1` or with thin lists.)
+            let mut uploads = list.prelude_uploads(&mut batch);
+            if !claimed.is_empty() {
+                claimed.append(&mut uploads);
+                uploads = claimed;
+            }
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }
@@ -7022,6 +7064,10 @@ impl HostList {
         if !coming_at_submit() {
             self.take_coming();
         }
+        // (Its reads of slots by index are all recorded by now.)
+        if crate::texture::hoist::on() {
+            self.deferred().upload_mark = Some(crate::texture::hoist::opened());
+        }
         crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
         crate::cardmeter::end_named(
             &self.list,
@@ -7463,7 +7509,7 @@ impl HostList {
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
             // into this one.
-            if crate::pool::on() && *first_upload {
+            if *first_upload && crate::pool::placed_in_block(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -8158,8 +8204,50 @@ impl HostList {
         batch.refresh_textures();
         waiting
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .filter_map(|upload| {
+                let first = upload.finish_refresh();
+                if upload.was_hoisted() {
+                    crate::texture::hoist::own_list(first.is_some());
+                }
+                first.map(|first| (upload, first))
+            })
             .collect()
+    }
+
+    /// The list left the frame's heap buffer pass to another list.
+    pub(crate) fn skipped_heap_pass(&self) {
+        self.deferred().skipped_heap_pass = true;
+    }
+
+    /// At submission, before the list's steps: the uploads texture passes of
+    /// other lists recorded (`crate::texture::hoist::take`), claimed for this
+    /// list's prelude ahead of its own uploads, each with whether it is the
+    /// first upload into its host copy. Their staging buffers are refreshed
+    /// first, and those claimed are held until the list is reset.
+    fn claim_hoisted(
+        &self,
+        batch: &mut Batch,
+        hoisted: Vec<crate::texture::PreludeUpload>,
+    ) -> Vec<(crate::texture::PreludeUpload, bool)> {
+        for upload in &hoisted {
+            let staging = upload.staging();
+            if batch.texture_due(&staging) {
+                batch.due.push(staging);
+            }
+        }
+        batch.refresh_textures();
+        let total = hoisted.len();
+        let claimed: Vec<_> = hoisted
+            .into_iter()
+            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .collect();
+        crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
+        let mut deferred = self.deferred();
+        for (upload, _) in &claimed {
+            upload.note_hoisted();
+            deferred.hoisted_uploads.push(upload.clone());
+        }
+        claimed
     }
 
     /// A copy source owned exclusively by this list until reset after its
@@ -9940,6 +10028,12 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            crate::texture::hoist::line();
+            heap_order::line();
+            crate::descriptor::tiny::line();
+            if let Some(line) = crate::shadow::find_index_line() {
+                tracing::info!("{line}");
+            }
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest] =
@@ -10379,7 +10473,16 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             let watched = if composed {
-                None
+                // What is shown: two planes put together, or a made picture.
+                let turn = |from, to| list.ResourceBarrier(&[transition(&back, from, to)]);
+                if crate::popwatch::on() {
+                    turn(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    let taken = crate::popwatch::take(&self.device, list, &back);
+                    turn(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                    taken
+                } else {
+                    None
+                }
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
