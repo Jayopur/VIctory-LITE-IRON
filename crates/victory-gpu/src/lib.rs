@@ -35,6 +35,8 @@ mod heat;
 /// What data really moved, recorded for the replay.
 mod moves;
 mod engine;
+#[cfg(windows)]
+mod images;
 mod server;
 pub use engine::gathered as operative_gathered;
 /// What each piece of title memory was last time, and where that says to put it.

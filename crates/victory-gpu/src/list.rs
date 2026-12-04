@@ -1422,6 +1422,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
+            crate::images::cleared(list, record.resource, rects.is_none());
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -1465,6 +1466,7 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        crate::images::cleared(list, record.resource, rects.is_none() && flags & 1 != 0);
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {

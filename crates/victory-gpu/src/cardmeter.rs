@@ -47,6 +47,8 @@ pub(crate) enum Kind {
     /// Inside one of those: from where a pipeline is bound to where the
     /// next one is, or the list ends ([`begin_named`]).
     Pipeline,
+    /// A pass of the title's drawing ([`begin_pass`]).
+    Pass,
 }
 
 /// Since the last frame-rate line: microseconds and lists of ours that bring
@@ -96,6 +98,8 @@ struct Meter {
     names: std::collections::HashMap<u32, String>,
     /// Since the last table: by name, the lists and their microseconds.
     by_name: std::collections::HashMap<String, (u64, u64)>,
+    /// The pass a pair times, by place.
+    passes: std::collections::HashMap<u32, u64>,
     /// The same by pipeline ([`begin_named`]): the times it was bound and
     /// the microseconds until the next one was.
     by_pipeline: std::collections::HashMap<String, (u64, u64)>,
@@ -168,6 +172,7 @@ fn make() -> Option<Meter> {
             pending: Default::default(),
             names: Default::default(),
             by_name: Default::default(),
+            passes: Default::default(),
             by_pipeline: Default::default(),
             frames: 0,
             seen: vec![(0, 0); PAIRS as usize],
@@ -256,6 +261,17 @@ pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span 
         if let Some(Some(m)) = meter.as_mut() {
             m.names.insert(span.0, name.to_owned());
         }
+    }
+    span
+}
+
+/// A pass of `crate::images` begins: [`end`] closes it.
+pub(crate) fn begin_pass(list: &ID3D12GraphicsCommandList, id: u64) -> Span {
+    let span = begin(list, Kind::Pass);
+    if span.0 != u32::MAX
+        && let Some(Some(m)) = METER.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        m.passes.insert(span.0, id);
     }
     span
 }
@@ -353,11 +369,13 @@ pub(crate) fn collect() {
         return;
     };
     let now = std::time::Instant::now();
+    let mut passes = Vec::new();
     while let Some(&(pair, kind, at)) = m.pending.front() {
         if now.duration_since(at) < AFTER {
             break;
         }
         m.pending.pop_front();
+        let pass = matches!(kind, Kind::Pass).then(|| m.passes.remove(&pair)).flatten();
         // SAFETY: the pair's sixteen bytes of the mapped read-back buffer;
         // the card wrote them long ago or never.
         let (begin, end) = unsafe {
@@ -368,7 +386,7 @@ pub(crate) fn collect() {
             continue;
         }
         let us = micros(begin, end, m.frequency);
-        if us > 0 && !matches!(kind, Kind::Pipeline) {
+        if us > 0 && !matches!(kind, Kind::Pipeline | Kind::Pass) {
             SPANS.lock().unwrap_or_else(|e| e.into_inner()).push((begin, end, kind as u8));
         }
         match kind {
@@ -390,6 +408,7 @@ pub(crate) fn collect() {
                     e.1 += us;
                 }
             }
+            Kind::Pass => passes.extend(pass.map(|id| (id, us))),
             Kind::Pipeline => {
                 if let Some(name) = m.names.remove(&pair) {
                     let e = m.by_pipeline.entry(name).or_insert((0, 0));
@@ -399,6 +418,7 @@ pub(crate) fn collect() {
             }
         }
     }
+    crate::images::timed(passes);
     m.frames += 1;
     if m.frames >= 256 {
         gaps(m.frequency, m.frames as f64);

@@ -1651,6 +1651,9 @@ impl State {
             };
             crate::list::ensure_state(list, self.depth as This, state);
         }
+        if crate::images::on() {
+            self.note_drawn(list);
+        }
         true
     }
 
@@ -3225,6 +3228,39 @@ impl State {
         job.done();
     }
 
+    /// Tells `crate::images` of a draw: what it draws into, and what it is
+    /// asked (its pipeline and constants).
+    fn note_drawn(&self, list: &HostList) {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let mut sig = crate::moves::mixed(0, self.pipeline as u64);
+        for t in p.stages.iter().map(|s| s.translated()) {
+            for u in t.used.iter().filter(|u| u.kind == ResourceType::Cbv) {
+                match (u.root, self.roots_ref(false).get(usize::from(u.slot))) {
+                    (RootType::Descriptor, Some(&Root::View(at))) => crate::moves::mix_memory(&mut sig, at, 256),
+                    (RootType::Table, Some(Root::Table(table))) => {
+                        if let Some(crate::descriptor::View::Constant(at, len)) =
+                            crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                        {
+                            crate::moves::mix_memory(&mut sig, at, len as usize);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for root in self.roots_ref(false) {
+            if let Root::Constants(c) = root {
+                for &w in c.iter() {
+                    sig = crate::moves::mixed(sig, u64::from(w));
+                }
+            }
+        }
+        let stores = p.stages.iter().any(|s| s.translated().stores);
+        crate::images::draw(list, &self.targets, self.depth, self.depth_state != DEPTH_READ, &p.name, stores, sig);
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
@@ -3262,6 +3298,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        crate::images::leave(list);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -5032,6 +5069,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 SHADER_RESOURCE
             };
             crate::list::ensure_state(list, *resource as This, state);
+            crate::images::bound(list, *resource as This);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)

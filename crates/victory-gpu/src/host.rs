@@ -1491,6 +1491,8 @@ pub(crate) struct HostList {
     /// The pair of timestamps its run is timed with since its last reset
     /// (`crate::cardmeter`), or none.
     meter: AtomicU32,
+    /// What it draws into and reads of images (`crate::images`).
+    pub(crate) images: Mutex<crate::images::Log>,
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
@@ -4697,6 +4699,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 meter: AtomicU32::new(u32::MAX),
+                images: Mutex::default(),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -6085,6 +6088,9 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        for list in runs {
+            crate::images::submitted(list);
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6942,6 +6948,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        crate::images::leave(self);
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -7011,6 +7018,7 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        self.images.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7076,6 +7084,7 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
         let wanted = if self.compute { compute_legal(wanted) } else { wanted };
+        crate::images::state(self, &copy, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -7101,6 +7110,7 @@ impl HostList {
         let wanted = legal_for(copy.flags(), wanted);
         let wanted = if self.compute { compute_legal(wanted) } else { wanted };
         self.changed_something();
+        crate::images::state(self, copy, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -9679,6 +9689,7 @@ impl Meter {
         crate::moves::presented();
         crate::server::presented();
         crate::engine::presented();
+        crate::images::presented();
         crate::cardmeter::collect();
         #[cfg(feature = "diagnostics")]
         {

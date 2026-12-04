@@ -167,12 +167,18 @@ fn mix(hash: &mut u64, word: u64) {
     *hash = (p as u64 ^ (p >> 64) as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
 }
 
+pub(crate) fn mixed(hash: u64, word: u64) -> u64 {
+    let mut h = hash;
+    mix(&mut h, word);
+    h
+}
+
 fn mix_words(hash: &mut u64, words: &[u32]) {
     words.iter().for_each(|&w| mix(hash, u64::from(w)));
 }
 
 /// Title memory's bytes (constants): as they are while the list is recorded.
-fn mix_memory(hash: &mut u64, at: u64, len: usize) {
+pub(crate) fn mix_memory(hash: &mut u64, at: u64, len: usize) {
     let mut bytes = [0u8; 4096];
     let len = len.min(bytes.len());
     // SAFETY: title memory; a fault leaves through the copy's failing exit.
