@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Runs every second frame only (`VICTORY_EFFECTS_HALF`).
+    #[cfg(windows)]
+    half: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// First sweep at which only the shader cache owned this container.
@@ -127,6 +130,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                half: stage == "compute" && runs_half(bytes, &full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -652,7 +657,61 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && (skipped_shader(pipeline(this)).is_some() || rests(pipeline(this)))
+}
+
+/// A compute pass of `VICTORY_EFFECTS_HALF` in a frame it does not run: what
+/// it wrote last stays.
+#[cfg(windows)]
+fn rests(p: &Pipeline) -> bool {
+    crate::frame::current() % 2 == 1 && p.shaders.iter().any(|s| s.half)
+}
+
+/// The compute program's own name in its container, if it has one.
+#[cfg(windows)]
+fn program_name(container: &[u8]) -> Option<&str> {
+    let at = container.windows(3).enumerate().find_map(|(i, w)| {
+        (w == b"CS_" && container.get(i + 3).is_some_and(u8::is_ascii_alphabetic) && (i == 0 || !container[i - 1].is_ascii_alphanumeric()))
+            .then_some(i)
+    })?;
+    let len = container[at..].iter().take(120).take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+    std::str::from_utf8(&container[at..at + len]).ok()
+}
+
+/// `VICTORY_EFFECTS_HALF=<part of a name or a 16-digit hash>,...` (off by
+/// default): compute programs that match run every second frame. Wrong for a
+/// pass whose output moves between buffers from frame to frame or is cleared
+/// first. `VICTORY_SHADER_NAMES=<file>` writes the hash and name of each
+/// compute program the title makes.
+#[cfg(windows)]
+fn runs_half(container: &[u8], hash: &str) -> bool {
+    static PARTS: OnceLock<Vec<String>> = OnceLock::new();
+    static NAMES: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let parts = PARTS.get_or_init(|| {
+        let set = std::env::var("VICTORY_EFFECTS_HALF").unwrap_or_default();
+        let parts: Vec<String> = set.split(',').map(str::trim).filter(|p| p.len() > 3).map(str::to_owned).collect();
+        if !parts.is_empty() {
+            tracing::warn!(count = parts.len(), "compute programs run every second frame by name (VICTORY_EFFECTS_HALF)");
+        }
+        parts
+    });
+    let names = NAMES.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_SHADER_NAMES")?;
+        std::fs::File::create(path).ok().map(Mutex::new)
+    });
+    if parts.is_empty() && names.is_none() {
+        return false;
+    }
+    let name = program_name(container).unwrap_or("");
+    if let Some(file) = names {
+        use std::io::Write;
+        let _ = writeln!(file.lock().unwrap_or_else(|e| e.into_inner()), "{hash} {name}");
+    }
+    let half = parts.iter().any(|p| name.contains(p.as_str()) || p == hash);
+    if half {
+        tracing::info!(hash, name, "runs every second frame (VICTORY_EFFECTS_HALF)");
+    }
+    half
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

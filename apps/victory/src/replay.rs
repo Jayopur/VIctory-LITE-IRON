@@ -470,7 +470,6 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     if std::env::var_os("VICTORY_HOST_NVIDIA").is_some_and(|v| v == "1") {
         victory_shader::emit::set_host_max_wave(32);
         victory_shader::emit::set_host_rdna(false);
-        victory_shader::emit::set_host_nvidia(true);
     } else {
         victory_shader::emit::set_host_max_wave(64);
         victory_shader::emit::set_host_rdna(true);

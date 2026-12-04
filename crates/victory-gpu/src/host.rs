@@ -324,6 +324,32 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Notes an upload buffer made new, by the place in our code that asked:
+/// what each place makes and waits for, said once every 5000 of them.
+fn upload_made_at(at: &'static std::panic::Location<'static>, size: u64, took: std::time::Duration) {
+    type Places = std::collections::BTreeMap<(&'static str, u32), [u64; 3]>;
+    static PLACES: Mutex<(u64, Places)> = Mutex::new((0, Places::new()));
+    let mut places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    places.0 += 1;
+    let of = places.1.entry((at.file(), at.line())).or_default();
+    of[0] += 1;
+    of[1] += size;
+    of[2] += took.as_micros() as u64;
+    if places.0.is_multiple_of(5000) {
+        let mut all: Vec<_> = places.1.iter().collect();
+        all.sort_by_key(|(_, of)| std::cmp::Reverse(of[2]));
+        let text: Vec<String> = all
+            .iter()
+            .take(6)
+            .map(|((file, line), of)| {
+                let file = std::path::Path::new(file).file_name().and_then(|f| f.to_str()).unwrap_or(file);
+                format!("{file}:{line} {} times {} MB {} ms", of[0], of[1] >> 20, of[2] / 1000)
+            })
+            .collect();
+        tracing::info!("upload buffers made new, by place, since the start: {}", text.join("; "));
+    }
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     let object: ID3D12Pageable = object.cast()?;
@@ -2332,6 +2358,8 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// As [`SPARE_MOST`], on a PC of 32 GiB or less.
+const SPARE_LIMITED: u64 = 384 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
@@ -2380,12 +2408,24 @@ impl<T> Spare<T> {
 }
 
 /// Scratch chunks no list holds.
-static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+/// The small ones ([`SCRATCH_FIRST`], which every list takes first) apart
+/// from the others: together, 4 MiB chunks nothing took filled the kept bytes
+/// and the small ones were freed and made anew, 45 a frame (run up-1).
+static SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()) }; 2];
+
+/// Where spare chunks of `size` bytes are kept.
+fn spare_of(size: u64) -> &'static Mutex<Spare<Chunk>> {
+    &SPARE[usize::from(size > SCRATCH_FIRST)]
+}
+
+/// The most the list threads keep of the small chunks, whatever the rest.
+const SPARE_SMALL: u64 = 192 << 20;
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+#[track_caller]
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some(chunk) = spare_of(size).lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
@@ -2414,10 +2454,20 @@ fn scratch_spare_limit() -> u64 {
     let normal = if keep_freed() && !crate::residency::limited_host_ram() {
         SPARE_KEPT
     } else {
-        SPARE_MOST
+        SPARE_LIMITED
     };
     let limit = asked.unwrap_or(normal);
-    if crate::residency::pressured() { limit.min(SPARE_MOST) } else { limit }
+    // Short of memory, but not at the end of it, what is kept stays: with
+    // 128 MiB a PC of 16 GiB freed and made 45 of these a frame, each waited
+    // for (runs src-1 and up-1: 272,000 in 400 s, 131 s of waits over the
+    // threads that prepare the frames).
+    if crate::residency::critical_commit() {
+        limit.min(SPARE_MOST)
+    } else if asked.is_none() && crate::residency::pressured() {
+        limit.min(SPARE_LIMITED)
+    } else {
+        limit
+    }
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
@@ -2428,11 +2478,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let mut freed = Vec::new();
+    let limit = scratch_spare_limit();
     {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(chunk, size, scratch_spare_limit())
+                let most = if size <= SCRATCH_FIRST { limit.min(SPARE_SMALL) } else { limit };
+                spare_of(size).lock().unwrap_or_else(|e| e.into_inner()).give(chunk, size, most)
             } else {
                 Some(chunk)
             };
@@ -2467,8 +2518,14 @@ fn trim_spare_chunks() {
         std::env::var("VICTORY_SPARE_FLOOR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(192) << 20
     });
     let floor = if crate::residency::critical_commit() { 0 } else { floor };
+    for spare in &SPARE {
+        trim_spare(spare, floor);
+    }
+}
+
+fn trim_spare(spare: &Mutex<Spare<Chunk>>, floor: u64) {
     let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() || spare.bytes <= floor {
             return;
         }
@@ -2771,6 +2828,9 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
+    /// Title textures whose upload the list's prelude records if the check at
+    /// submission finds it due (`crate::texture::prelude_uploads`).
+    prelude_uploads: Vec<crate::texture::PreludeUpload>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -6245,7 +6305,9 @@ impl Host {
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
+            let uploads = list.prelude_uploads(&mut batch);
+            if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7336,7 +7398,7 @@ impl HostList {
     /// states become those the list ends with. For depth textures with a
     /// colour twin it first copies the side the list uses as it finds it
     /// from the other, if a list submitted earlier left it behind.
-    fn prelude(&self) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7391,13 +7453,45 @@ impl HostList {
                 }
             }
         }
+        // The uploads decided at submission: each host copy to the copy
+        // destination state, and from there to the state the list starts
+        // with (back to its real state if the list does not use it).
+        let mut aliasing = Vec::new();
+        for (upload, first_upload) in uploads {
+            let copy = &upload.copy;
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            // A texture cut from a block may lie where another did: what the
+            // card holds of that one is done with before the first upload
+            // into this one.
+            if crate::pool::on() && *first_upload {
+                aliasing.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: a borrowed pointer the barrier never releases.
+                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                        }),
+                    },
+                });
+            }
+            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            if real != COPY_DEST {
+                to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                if !states.contains_key(&key) {
+                    barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                }
+            }
+            copying.insert(key, COPY_DEST);
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
         let Some((allocator, list)) = self
@@ -7412,11 +7506,17 @@ impl HostList {
         let record_prelude = || unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                if !aliasing.is_empty() {
+                    list.ResourceBarrier(&aliasing);
+                }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                for (upload, _) in uploads {
+                    upload.record(list);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -7700,6 +7800,7 @@ impl HostList {
     /// reset.
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    #[track_caller]
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
         let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
@@ -8033,6 +8134,32 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    /// [`HostList::defer_texture`] of a texture whose upload the list's
+    /// prelude records if the check finds it due
+    /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
+    pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Texture(upload.staging()));
+        deferred.prelude_uploads.push(upload);
+    }
+
+    /// At submission, after the list's steps: the textures whose upload its
+    /// prelude records, each with whether it is the first upload into its
+    /// host copy. Their staging buffers are refreshed first (those the
+    /// submission's steps left pending). Ported from
+    /// Belobug/VIctory-Belobug-AMD 5d6bd84 by way of Lesloo/longroad (GPL-3.0).
+    fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
+        let waiting = self.deferred().prelude_uploads.clone();
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        batch.refresh_textures();
+        waiting
+            .into_iter()
+            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .collect()
     }
 
     /// A copy source owned exclusively by this list until reset after its
@@ -9554,7 +9681,16 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let began = std::time::Instant::now();
+        let at = std::panic::Location::caller();
+        let made = self.new_upload_buffer(size);
+        upload_made_at(at, size, began.elapsed());
+        made
+    }
+
+    fn new_upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

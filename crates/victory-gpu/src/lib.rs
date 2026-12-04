@@ -58,6 +58,12 @@ mod draw;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+
+/// Frames the title has begun.
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
