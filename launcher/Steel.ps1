@@ -310,7 +310,7 @@ $Tiers['SAFE'] = @{
 }
 $SteelFile = Join-Path $DataDir 'steel.json'
 # Raised whenever the tiers' settings change: a saved tier is applied again.
-$TierVersion = 9
+$TierVersion = 10
 
 # The PC's graphics memory (the largest card's; nvidia-smi, else the display
 # adapters' registry entries, which hold 64-bit sizes) and RAM, in GB.
@@ -342,9 +342,71 @@ function Get-Hardware {
     $c = Get-CimInstance Win32_VideoController -ErrorAction Stop | Sort-Object AdapterRAM -Descending | Select-Object -First 1
     if ($c -and $c.Name) { $gpu = [string]$c.Name }
   } catch {}
+  # An NVIDIA card: its own name, memory, generation and power limit. (Windows'
+  # list caps AdapterRAM at 4 GB, so on a laptop with a built-in GPU it could
+  # name the wrong card.)
+  $nv = Get-NvidiaCard
+  if ($nv) { $gpu = $nv.Name; $vram = $nv.MemGB }
   $ram = 16
   try { $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB) } catch {}
-  return @{ Vram = $vram; Ram = $ram; Gpu = $gpu }
+  return @{ Vram = $vram; Ram = $ram; Gpu = $gpu; Nvidia = $nv }
+}
+
+# The NVIDIA card with the most memory, from nvidia-smi: name, memory (GB),
+# generation (compute capability, e.g. 8.6 for RTX 30) and power limit (W).
+# $null without one. Older drivers do not know compute_cap: asked again without it.
+function Get-NvidiaCard {
+  $rows = $null
+  foreach ($fields in @('name,memory.total,compute_cap,enforced.power.limit,power.max_limit', 'name,memory.total')) {
+    try {
+      $q = & nvidia-smi "--query-gpu=$fields" --format=csv,noheader,nounits 2>$null
+      if ($LASTEXITCODE -eq 0 -and $q) { $rows = @($q); break }
+    } catch {}
+  }
+  if (-not $rows) { return $null }
+  $best = $null
+  foreach ($row in $rows) {
+    $p = @(([string]$row).Split(',') | ForEach-Object { $_.Trim() })
+    $mb = 0; [void][int]::TryParse($p[1], [ref]$mb)
+    $cap = 0.0; $watts = 0.0; $most = 0.0
+    $inv = [Globalization.CultureInfo]::InvariantCulture; $num = [Globalization.NumberStyles]::Float
+    if ($p.Count -ge 3) { [void][double]::TryParse($p[2], $num, $inv, [ref]$cap) }
+    if ($p.Count -ge 4) { [void][double]::TryParse($p[3], $num, $inv, [ref]$watts) }
+    if ($p.Count -ge 5) { [void][double]::TryParse($p[4], $num, $inv, [ref]$most) }
+    $card = @{ Name = $p[0]; MemGB = [math]::Round($mb / 1024, 1); Cap = $cap; Watts = [math]::Round($watts); MostWatts = [math]::Round($most); Laptop = ($p[0] -match 'Laptop|Max-Q|Mobile') }
+    if (-not $best -or $card.MemGB -gt $best.MemGB) { $best = $card }
+  }
+  return $best
+}
+
+# NVIDIA tuning laid over a tier: what the tier set for the 4 GB laptop it was
+# measured on, fitted to the card actually in this PC. Returns the switches to
+# set, the ones to clear and plain notes for the window.
+#   - Pool mirror on the card: the whole pool when it fits in a quarter of the
+#     card's memory (6 GB and up), else what the tier set.
+#   - Card memory cap (VICTORY_VRAM_BUDGET_MB, 3000 in LOW for 4 GB cards):
+#     cleared on 5 GB and up, so the layer uses the card's real budget.
+#   - Heat placement (read-mostly game memory gets a copy on the card): on with
+#     8 GB and up. It cost ~0.5 FPS on the full 4 GB card; a card with room is
+#     what it was built for. Not measured on such a card yet.
+#   - Notes: no mesh shaders before RTX 20 / GTX 16 (compute capability 7.5),
+#     no ray tracing on GTX 16, and a card held under 60% of its power limit.
+function Get-NvidiaTuning([string]$t) {
+  $out = @{ Set = @{}; Clear = @(); Notes = @() }
+  $nv = $script:hw.Nvidia
+  if (-not $nv -or $t -eq 'SAFE') { return $out }
+  $gb = $nv.MemGB
+  $pool = [int]$Tiers[$t].Set['VICTORY_POOL_MIRROR']
+  if ($pool -gt 0 -and $gb -ge 5) {
+    $quarter = [int]($gb * 1024 / 4)
+    if ($quarter -ge $pool) { $out.Set['VICTORY_POOL_MIRROR_CARD_MB'] = [string]$pool; $out.Notes += "whole $pool MB pool kept on the card" }
+  }
+  if ($gb -ge 5 -and $Tiers[$t].Set.Contains('VICTORY_VRAM_BUDGET_MB')) { $out.Clear += 'VICTORY_VRAM_BUDGET_MB'; $out.Notes += "no 3,000 MB cap: the card's own $gb GB budget is used" }
+  if ($gb -ge 8) { $out.Set['VICTORY_HEAT_PLACE'] = '1'; $out.Notes += 'heat placement on (card has room; not measured on such a card yet)' }
+  if ($nv.Cap -gt 0 -and $nv.Cap -lt 7.5) { $out.Notes += 'WARNING: this card has no mesh shaders (needs GTX 16 / RTX 20 or newer); most of the world will not draw' }
+  if ($nv.Name -match 'GTX') { $out.Notes += 'GTX card: no ray tracing, leave Ray tracing off' }
+  if ($nv.Watts -gt 0 -and $nv.MostWatts -gt 0 -and $nv.Watts -lt 0.6 * $nv.MostWatts) { $out.Notes += "card held at $($nv.Watts) W of its $($nv.MostWatts) W: plug in and pick Best performance in Windows (and in the laptop maker's app)" }
+  return $out
 }
 function Get-SuggestedTier($hw) {
   if ($hw.Vram -ge 10 -and $hw.Ram -ge 24) { return 'HIGH' }
@@ -395,12 +457,16 @@ function Set-Tier([string]$t) {
   Sync-State
   foreach ($k in $TierKeys) { [void]$state.overrides.Remove($k) }
   foreach ($k in $tier.Set.Keys) { $state.overrides[$k] = $tier.Set[$k] }
+  $nvTune = Get-NvidiaTuning $t
+  foreach ($k in $nvTune.Clear) { [void]$state.overrides.Remove($k) }
+  foreach ($k in $nvTune.Set.Keys) { $state.overrides[$k] = $nvTune.Set[$k] }
   $state.profile = $tier.Profile; $state.console = $tier.Console
   Fill-Grid; Fill-Switches; Update-Preview
   Save-Settings $state
   try { (@{ tier = $t; version = $TierVersion } | ConvertTo-Json) | Set-Content -LiteralPath $SteelFile -Encoding UTF8 } catch {}
   Show-Tier $t
-  Say "$t settings applied: profile, console and $($tier.Set.Count) switches. Your other overrides are kept." $Pal.Good
+  $nvSaid = if ($nvTune.Notes.Count) { " NVIDIA tuning: $($nvTune.Notes -join '; ')." } else { '' }
+  Say "$t settings applied: profile, console and $($tier.Set.Count) switches.$nvSaid Your other overrides are kept." $Pal.Good
 }
 
 Add-Stack $play @($gameCard, (New-Gap), $tierCard, (New-Gap), $launchCard, (New-Gap), $checkCard)
@@ -777,7 +843,8 @@ Fill-Grid; Fill-Switches; Update-Preview; Update-Check
 # settings are this version's.
 $hw = Get-Hardware
 $suggested = Get-SuggestedTier $hw
-$tierDetected.Text = "Detected: $($hw.Gpu), $($hw.Vram) GB graphics memory, $($hw.Ram) GB RAM.  Suggested: $suggested"
+$nvAbout = if ($hw.Nvidia -and $hw.Nvidia.Cap -gt 0) { " (NVIDIA, generation $($hw.Nvidia.Cap)$(if ($hw.Nvidia.Watts) { ", $($hw.Nvidia.Watts) W" }))" } else { '' }
+$tierDetected.Text = "Detected: $($hw.Gpu)$nvAbout, $($hw.Vram) GB graphics memory, $($hw.Ram) GB RAM.  Suggested: $suggested"
 $savedTier = ''; $savedVersion = 0
 try {
   if (Test-Path -LiteralPath $SteelFile) {

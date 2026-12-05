@@ -321,6 +321,15 @@ Measured, not adopted:
 
 **Card time by kind of shader (run deep-2, 68 ms of card time listed per frame):** compute 37.2 ms (230 programs), mesh+pixel 16.1 ms (103), vertex+pixel 7.0 ms (46), depth-only mesh 2.3 ms (21). The game names no program as lighting, culling, animation or effects; they show only as code numbers. Most of that work is compute. Re-using or skipping it was measured before: drawing passes at most 0.3 ms (#53), compute at most 1-2 ms (#44). Shader compile options: none gave a real gain (the "with" half of each test is ~1.4 ms faster even when 0 shaders change, so the measured gains are the order of the test).
 
+**NVIDIA tuning in the launcher (2026-12-04).** Each tier was made for the 4 GB laptop. Now `launcher/Steel.ps1` asks `nvidia-smi` for the card's name, memory, generation (compute capability) and power limit (current and highest), and adjusts the tier to fit (tier version 10, so saved tiers are applied again).
+- **6 GB or more:** the whole pool mirror goes on the card, when it fits in a quarter of the card's memory.
+- **5 GB or more:** LOW's 3,000 MB memory cap is dropped.
+- **8 GB or more:** heat placement is on.
+- **Warnings:** no mesh shaders (generation below 7.5), no ray tracing on GTX cards, and a power limit under 60% of the card's highest. The laptop shows "35 W of its 95 W".
+- **Your laptop:** settings unchanged, only the power warning is new.
+- **Tested:** detection and these rules, on this laptop and on four pretend cards (RTX 4070 12 GB, RTX 3060 Laptop 6 GB, GTX 1660 Super, GTX 1070). No game run on a bigger card yet.
+- **Also fixed:** the detected card's name came from Windows' list, which caps card memory at 4 GB. Now it comes from the NVIDIA driver.
+
 Still open, in order:
 1. Memory saver: a long run to settle the one early stop; then the PC-side mirrors of card copies (465-500 MB of zeros); then on by default.
 2. Startup: black screen and slow first minute (preload shaders and textures).

@@ -34,6 +34,17 @@ The launcher detects your graphics card and RAM on first start and fills in all 
 | **SAFE** | If the game doesn't start on another tier | Turns off the main features only tested on our own PC; slower |
 | **HIGH** | 10 GB graphics card or more and 32 GB RAM (RTX 3080 / 4070 / 5070 class) | Series X, full textures at 1920x1080, every load-saving feature |
 
+**NVIDIA cards (2026-12-04):** the launcher also reads your NVIDIA card's name, memory, generation and power limit,
+and fits the tier to it:
+- On 6 GB or more, the game's whole memory pool is kept on the card.
+- On 5 GB or more, LOW's 3,000 MB memory cap is dropped, so your card's full memory is used.
+- On 8 GB or more, heat placement is on: memory the game mostly reads gets a copy on the card.
+- It warns you if your card has no mesh shaders (older than GTX 16 / RTX 20), or if it is held under 60% of its power
+  limit (common on laptops).
+
+These settings are only tested on the 4 GB laptop so far, where none of them change anything. If you have a bigger card,
+please send your numbers.
+
 **First start:** shaders are built while you play, so expect a few minutes of low FPS and missing objects.
 After that they load from the cache. (Optional: **Tools, Precompile shaders** does it ahead of time.)
 
