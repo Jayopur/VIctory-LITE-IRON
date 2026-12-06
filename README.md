@@ -20,7 +20,7 @@ flowchart LR
     E --> F["Step 3: <b>PLAY</b>"]
 ```
 
-1. Download **`VIctory-LITE-Steel-v3-windows-x64.zip`** from [Releases](../../releases) and unzip it into a new folder.
+1. Download **`VIctory-LITE-Steel-v4-windows-x64.zip`** from [Releases](../../releases) and unzip it into a new folder.
 2. Double-click **`Steel.cmd`**. It's the only thing you need to click. Everything else lives in the `engine` folder.
 3. Pick your game file and press **PLAY**. (If you haven't picked a game file yet, PLAY asks for it.)
 
@@ -50,7 +50,7 @@ After that they load from the cache. (Optional: **Tools, Precompile shaders** do
 
 **Requirements:** Windows 10 2004+ or 11 (x64), a CPU with AVX2, and a graphics card with mesh shaders and Shader
 Model 6.6: NVIDIA GTX 16xx / RTX 20-50, AMD RX 6000 or newer, or Intel Arc. GTX 10xx, RX 400/500/5000 and
-integrated graphics **cannot** draw the world. 16 GB RAM with a system-managed pagefile on an SSD; close browsers,
+integrated graphics **cannot** draw the world. Nothing else to install: the engine carries its own Visual C++ runtime. 16 GB RAM with a system-managed pagefile on an SSD; close browsers,
 Discord and torrent clients while playing.
 
 ## How it works
@@ -96,7 +96,29 @@ What each part saves, measured on the test laptop:
 Where it stands on the test laptop: **about 12-13 FPS median** (start of this fork: ~4; steel-v1: ~7.5). The CPU's
 work per frame dropped from ~63 to ~38 ms. On this laptop the **graphics card** is busy about 95% of the time (~60 ms a frame). Stronger PCs are not measured yet. Please send your numbers.
 
-## What's new in steel-v3
+## What's new in steel-v4
+
+- **NVIDIA cards get their own fit.** The launcher reads your NVIDIA card's memory, generation and power limit, and
+  adjusts the tier to it (see above). It warns you if the card is held well under its power limit, which is common on laptops.
+  Only tested on the 4 GB laptop so far.
+- **Less flicker:** textures that used to show black, gray or blank for a frame now show a small copy of the right
+  texture until the full one is ready.
+- **Fewer stalls:** the engine skips waiting on the graphics card when there's nothing to wait for, and upload space is
+  made ahead of time on a helper thread.
+- **Crash fixes:** the MID start crash, and a crash when textures shared memory (`0x80070057`).
+- **Works out of the box:** nothing extra to install, since the Visual C++ runtime is now built into the engine. The
+  Windows 10 Direct3D helper that steel-v3's zip left out is back in. Each zip is tested by unzipping it into a fresh
+  folder and starting it there (`scripts\pack.ps1`). A `START HERE.txt` sits beside `Steel.cmd`.
+- **SAFE tier:** if the game won't start, this turns off everything only tested on our own PC.
+- **On Windows 10:** PLAY offers Microsoft's newer Direct3D file. This did not fix the start crash for one tester.
+- **Built, but off by default (turn on in Tuning to test):**
+  - Memory saver: gives memory only to the parts of game memory that hold data. Uses 0.35-0.55 GB less of the PC's
+    memory, with no change in speed.
+  - Operative Engine: learns where heavy data runs best. No gain proven yet.
+
+Test laptop (RTX 3050 Ti 4 GB, 35 W): **about 10-13 FPS**, depending on the scene.
+
+## What was new in steel-v3
 
 - **One launcher, three steps.** The Play page is just: your game file, your machine tier, PLAY. Runner, console,
   profile and capture moved to **Tools, Advanced**. The old `Launcher.cmd` window is gone. The zip has only

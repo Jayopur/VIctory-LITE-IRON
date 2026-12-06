@@ -24,7 +24,7 @@ Measured machine unless said otherwise: RTX 3050 Ti Laptop 4 GB (PCIe 3.0 x8, re
 limit** (~59 ms a frame of the title's own work, ~95% busy; 3.6 GB used against a 3.37 GB budget, but
 2026-12-02: lowering priorities gave no gain, but use never fell under the budget, so whether the spill slows it is still open); the **submitting thread** is next (~38-49 ms).
 Benchmark caveat: an 8-minute run gives only ~45 s in the world, so differences under ~1 FPS are noise.
-Released: **steel-v3** (2026-12-02, commit da8eb5e), the only release up; older ones taken down (tags kept). Pack
+Released: **steel-v4** (2026-12-05), the only release up; older ones taken down (tags kept). Packed by `scripts/pack.ps1`: engine built with the C++ runtime inside (`crt-static`, no Visual C++ install needed), `get-d3d12.ps1` included (missing from the steel-v3 zip), `START HERE.txt`, and every zip unzipped into a fresh folder and started there with empty settings before it goes up. Pack
 layout: `Steel.cmd`, README, LICENSE at the top, everything else in `engine\`. The old `Launcher.cmd` is gone.
 
 ## Done
