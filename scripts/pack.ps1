@@ -24,9 +24,36 @@ function Fail([string]$why) { Write-Host "PACK FAILED: $why" -ForegroundColor Re
 # 1. The engine must not need Microsoft's Visual C++ runtime installed.
 $exe = Join-Path $bin 'victory.exe'
 if (-not (Test-Path $exe)) { Fail "no $exe (build it first, see the top of this script)" }
-$text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
-foreach ($dll in 'vcruntime140.dll', 'msvcp140.dll') {
-    if ($text -match [regex]::Escape($dll)) { Fail "victory.exe still needs $dll: build with RUSTFLAGS=-C target-feature=+crt-static" }
+# (The import table itself: the names also appear as plain text, for the title's own imports.)
+function Get-PeImports([string]$path) {
+    $b = [IO.File]::ReadAllBytes($path)
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    $opt = $pe + 24
+    $nsec = [BitConverter]::ToUInt16($b, $pe + 6)
+    $secs = $opt + [BitConverter]::ToUInt16($b, $pe + 20)
+    $toOff = {
+        param($rva)
+        for ($i = 0; $i -lt $nsec; $i++) {
+            $s = $secs + 40 * $i
+            $va = [BitConverter]::ToUInt32($b, $s + 12); $vs = [BitConverter]::ToUInt32($b, $s + 8)
+            if ($rva -ge $va -and $rva -lt $va + [Math]::Max($vs, 1)) { return $rva - $va + [BitConverter]::ToUInt32($b, $s + 20) }
+        }
+        throw "no section holds $rva"
+    }
+    $d = & $toOff ([BitConverter]::ToUInt32($b, $opt + 120))
+    while (($nameRva = [BitConverter]::ToUInt32($b, $d + 12)) -ne 0) {
+        $o = & $toOff $nameRva; $e = $o
+        while ($b[$e] -ne 0) { $e++ }
+        [Text.Encoding]::ASCII.GetString($b, $o, $e - $o)
+        $d += 20
+    }
+}
+# Every file the engine loads at start must come with Windows 10 and 11.
+$windows = 'advapi32|bcrypt|bcryptprimitives|combase|d3dcompiler_47|dbghelp|dxgi|kernel32|ntdll|ole32|oleaut32|user32|winmm|xinput1_4|api-ms-win-core-.*'
+foreach ($file in 'victory.exe', 'victory-profile.exe') {
+    foreach ($dll in Get-PeImports (Join-Path $bin $file)) {
+        if ($dll -notmatch "^($windows)\.dll$") { Fail "$file needs $dll, which Windows does not ship (Visual C++ runtime? build with RUSTFLAGS=-C target-feature=+crt-static)" }
+    }
 }
 
 # 2. The folder: Steel.cmd, the README, LICENSE and a start note at the top,
